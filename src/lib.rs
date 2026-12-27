@@ -10,7 +10,9 @@ pub mod g2p;
 pub mod psola;
 pub mod selector;
 pub mod simd;
+pub mod style;
 pub mod synth;
 pub mod unitdb;
 
+pub use style::StyleConfig;
 pub use synth::{SynthEngine, SynthError, SynthParams, SAMPLE_RATE};

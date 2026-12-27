@@ -9,16 +9,23 @@ PACK="${ZARYA_TEST_PACK:-voices/sonya}"
 echo "== fmt =="
 cargo fmt --check
 
+echo "== clippy =="
+# Mirror CI: clippy reports style suggestions without failing the gate.
+RUSTFLAGS="" cargo clippy --all-targets --locked
+
 echo "== build release (lib, bins, examples) =="
-cargo build --release --lib --bins --examples
+cargo build --release --locked --lib --bins --examples
 
 echo "== unit/integration tests =="
 if [ -f "$PACK/meta.tsv" ]; then
-  ZARYA_TEST_PACK="$(cd "$(dirname "$PACK")" && pwd)/$(basename "$PACK")" cargo test --release
+  ZARYA_TEST_PACK="$(cd "$(dirname "$PACK")" && pwd)/$(basename "$PACK")" cargo test --release --locked
 else
   echo "note: voice pack not found at $PACK; pack-dependent tests will skip"
-  cargo test --release
+  cargo test --release --locked
 fi
+
+echo "== CLI preset listing =="
+"$TARGET_DIR/release/zarya-tts" --list-presets | grep -qx softlow
 
 if [ -f "$PACK/meta.tsv" ]; then
   echo "== C ABI smoke =="

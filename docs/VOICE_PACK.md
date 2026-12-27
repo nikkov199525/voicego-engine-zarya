@@ -10,7 +10,11 @@ pack/
   meta.tsv      # UTF-8 key<TAB>value metadata
   unitdb.dat    # binary unit database (format below)
   samples.pcm   # raw little-endian signed 16-bit mono PCM corpus
+  presets.toml  # optional persona overrides/additions (format below)
 ```
+
+Packs without `presets.toml` use the 12 built-in persona presets unchanged;
+the format stays backward compatible.
 
 ### `meta.tsv`
 
@@ -86,6 +90,56 @@ Half pairing: left half `L` and right half `R` belong to the same recorded unit
 when `rec10` is equal and `R.start == L.start + L.dur` (modulo 32-bit start);
 paired halves are concatenated sample-exactly. Unpaired halves are joined by
 period-aligned COLA crossfades.
+
+## Optional personas (`presets.toml`)
+
+A pack may override built-in persona presets or add new ones with an optional
+`presets.toml` file in the pack directory. Persona tables are named
+`[personas.<name>]`; names are lower-cased ASCII letters, digits, `_` or `-`.
+Missing keys default to neutral values. The file is plain UTF-8 TOML subset:
+comments (`#`), blank lines, `[personas.<name>]` headers and numeric
+`key = value` assignments.
+
+```toml
+[personas.warm]
+pitch_semitones = -1.0
+formant_scale = 0.97
+eq_low_db = 2.5
+eq_presence_db = -1.5
+eq_high_db = -2.0
+breath_db = -18.0
+pause_scale = 1.1
+
+[personas.bright]
+pitch_semitones = 1.0
+formant_scale = 1.03
+eq_low_db = -1.0
+eq_presence_db = 1.5
+eq_high_db = 2.0
+breath_db = -20.0
+pause_scale = 0.95
+```
+
+Allowed keys and validation ranges (each value must be finite and inside the
+range; invalid values fail pack validation when the pack is opened):
+
+| key | range | meaning |
+|---|---|---|
+| `pitch_semitones` | -5.0 … 7.0 | added to pitch/PSOLA contour |
+| `formant_scale` | 0.90 … 1.10 | spectral-envelope frequency warp |
+| `eq_low_db` | -3.0 … 3.0 | low shelf ~200 Hz |
+| `eq_presence_db` | -2.5 … 2.5 | presence peak ~3 kHz |
+| `eq_high_db` | -3.0 … 3.0 | high shelf ~5 kHz |
+| `breath_db` | 0 (off) or -30.0 … -12.0 | breath noise dB relative to voiced RMS |
+| `pause_scale` | 0.5 … 1.5 | pause-duration multiplier |
+
+Unknown tables/keys, duplicate personas or keys, malformed numbers and
+out-of-range values are rejected with the file path and line number. A pack
+persona with the same name as a built-in replaces it; new names are appended
+to the engine/CLI preset listing (`zarya-tts --list-presets`). Built-in
+aliases (`none`, `smooth`, `youthful`, etc.) resolve to the corresponding
+canonical built-in unless the pack explicitly defines that exact name. The
+default preset remains `neutral`.
 
 ## Raw phone alphabet
 

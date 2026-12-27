@@ -19,4 +19,8 @@ render sonya_question "Как дела?"
 render sonya_numbers "Один два три. Сто двадцать три. Сорок пять рублей."
 render sonya_long "Сегодня хорошая погода, и мы пойдём гулять в парк после работы. Пожалуйста, повторите ещё раз."
 render sonya_stream "Москва — столица России." --stream --chunk 256
+render sonya_warm "Привет!" --preset warm
+render sonya_bright "Привет!" --preset bright
+render sonya_whisper "Привет!" --preset whisper
+render sonya_softlow "Привет!" --preset softlow
 ls -l "$OUT"/*.wav

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use zarya_tts::g2p;
 use zarya_tts::simd;
+use zarya_tts::style;
 use zarya_tts::synth::{SynthEngine, SynthError, SynthParams};
 
 fn write_wav(path: &str, samples: &[i16], sr: u32) -> Result<(), String> {
@@ -161,6 +162,7 @@ fn main() -> ExitCode {
     let mut params = SynthParams::default();
     let mut print_phon = false;
     let mut dump_plan = false;
+    let mut list_presets = false;
     let mut stream_report = false;
     let mut cancel_chunks: Option<usize> = None;
     let mut jobs = 1usize;
@@ -194,6 +196,66 @@ fn main() -> ExitCode {
             "--dict" => {
                 i += 1;
                 params.dict_path = args.get(i).cloned();
+            }
+            "--preset" => {
+                i += 1;
+                params.preset = args.get(i).cloned().unwrap_or_default();
+            }
+            "--persona" => {
+                i += 1;
+                params.persona = args.get(i).cloned().unwrap_or_default();
+            }
+            "--list-presets" => {
+                list_presets = true;
+            }
+            "--pitch-semitones" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    params.pitch_semitones = v;
+                    params.style_mask |= style::FLAG_PITCH_SEMITONES_SET;
+                }
+            }
+            "--formant" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    params.formant_scale = v;
+                    params.style_mask |= style::FLAG_FORMANT_SET;
+                }
+            }
+            "--eq-low" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    params.eq_low_db = v;
+                    params.style_mask |= style::FLAG_EQ_LOW_SET;
+                }
+            }
+            "--eq-presence" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    params.eq_presence_db = v;
+                    params.style_mask |= style::FLAG_EQ_PRESENCE_SET;
+                }
+            }
+            "--eq-high" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    params.eq_high_db = v;
+                    params.style_mask |= style::FLAG_EQ_HIGH_SET;
+                }
+            }
+            "--breath-db" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    params.breath_db = v;
+                    params.style_mask |= style::FLAG_BREATH_SET;
+                }
+            }
+            "--pause-scale" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    params.pause_scale = v;
+                    params.style_mask |= style::FLAG_PAUSE_SET;
+                }
             }
             "--rate" => {
                 i += 1;
@@ -253,7 +315,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--help" | "-h" => {
-                println!("usage: zarya-tts --text TEXT|--text-file FILE --out WAV [--pack DIR] [--voice sonya] [--dict PATH] [--rate R] [--pitch P] [--tone T] [--volume V] [--chunk N] [--jobs N] [--stream] [--cancel-chunks N] [--print-phones]");
+                println!("usage: zarya-tts --text TEXT|--text-file FILE [--out WAV] [--pack DIR] [--voice sonya] [--dict PATH] [--preset NAME|--persona NAME] [--list-presets] [--pitch-semitones ST] [--formant F] [--eq-low DB] [--eq-presence DB] [--eq-high DB] [--breath-db DB] [--pause-scale F] [--rate R] [--pitch P] [--tone T] [--volume V] [--chunk N] [--jobs N] [--stream] [--cancel-chunks N] [--print-phones] [--dump-plan] [--simd] [--version]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -262,6 +324,28 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
+    }
+    if list_presets {
+        let names = match &pack {
+            Some(p) => match SynthEngine::open(std::path::Path::new(p)) {
+                Ok(e) => e.preset_names(),
+                Err(e) => {
+                    eprintln!("engine open failed: {e}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => match SynthEngine::open_default() {
+                Ok(e) => e.preset_names(),
+                Err(_) => style::DEFAULT_PRESET_NAMES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            },
+        };
+        for name in names {
+            println!("{name}");
+        }
+        return ExitCode::SUCCESS;
     }
     if text.is_empty() {
         if let Some(tf) = &text_file {

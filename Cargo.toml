@@ -1,8 +1,8 @@
 [package]
 name = "zarya-engine"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "zarya: independent clean-room Russian unit-selection speech synthesis engine (voice sonya, external voice packs)"
+description = "zarya: independent clean-room Russian unit-selection speech synthesis engine (voice sonya, external voice packs, bounded persona presets)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Ravino/voicego-engine-zarya"
 authors = ["Evgeniy Nekrasov <evgeniynekrasov@tutamail.com>"]

@@ -17,6 +17,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::style;
 use crate::synth::{SynthEngine, SynthError, SynthParams, SAMPLE_RATE};
 
 pub const ZARYA_TTS_ABI_VERSION: c_uint = 1;
@@ -28,6 +29,14 @@ pub const ZARYA_TTS_ERR_SYNTH: c_int = -3;
 pub const ZARYA_TTS_ERR_CANCELLED: c_int = -4;
 pub const ZARYA_TTS_ERR_BUSY: c_int = -5;
 pub const ZARYA_TTS_ERR_PANIC: c_int = -6;
+
+pub const ZARYA_TTS_PARAM_FORMANT_SET: u32 = style::FLAG_FORMANT_SET;
+pub const ZARYA_TTS_PARAM_EQ_LOW_SET: u32 = style::FLAG_EQ_LOW_SET;
+pub const ZARYA_TTS_PARAM_EQ_PRESENCE_SET: u32 = style::FLAG_EQ_PRESENCE_SET;
+pub const ZARYA_TTS_PARAM_EQ_HIGH_SET: u32 = style::FLAG_EQ_HIGH_SET;
+pub const ZARYA_TTS_PARAM_BREATH_SET: u32 = style::FLAG_BREATH_SET;
+pub const ZARYA_TTS_PARAM_PAUSE_SET: u32 = style::FLAG_PAUSE_SET;
+pub const ZARYA_TTS_PARAM_PITCH_SEMITONES_SET: u32 = style::FLAG_PITCH_SEMITONES_SET;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> =
@@ -56,6 +65,10 @@ fn map_error(e: SynthError) -> c_int {
         SynthError::Io(s) => {
             set_error(&s);
             ZARYA_TTS_ERR_IO
+        }
+        SynthError::Invalid(s) => {
+            set_error(&s);
+            ZARYA_TTS_ERR_INVALID
         }
         SynthError::Synth(s) => {
             set_error(&s);
@@ -87,6 +100,32 @@ pub struct zarya_tts_params {
     pub chunk_samples: u32,
     pub jobs: u32,
     pub reserved: [u32; 4],
+    pub flags: u32,
+    pub preset: *const c_char,
+    pub persona: *const c_char,
+    pub pitch_semitones: f32,
+    pub formant_scale: f32,
+    pub eq_low_db: f32,
+    pub eq_presence_db: f32,
+    pub eq_high_db: f32,
+    pub breath_db: f32,
+    pub pause_scale: f32,
+}
+
+/// Exact layout of the 0.1.0 header (accepted for backward compatibility).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct zarya_tts_params_v01 {
+    pub struct_size: u32,
+    pub voice: *const c_char,
+    pub dict_path: *const c_char,
+    pub rate: f32,
+    pub pitch: f32,
+    pub tone: f32,
+    pub volume: f32,
+    pub chunk_samples: u32,
+    pub jobs: u32,
+    pub reserved: [u32; 4],
 }
 
 impl zarya_tts_params {
@@ -102,6 +141,16 @@ impl zarya_tts_params {
             chunk_samples: 512,
             jobs: 1,
             reserved: [0; 4],
+            flags: 0,
+            preset: ptr::null(),
+            persona: ptr::null(),
+            pitch_semitones: 0.0,
+            formant_scale: 1.0,
+            eq_low_db: 0.0,
+            eq_presence_db: 0.0,
+            eq_high_db: 0.0,
+            breath_db: 0.0,
+            pause_scale: 1.0,
         }
     }
 }
@@ -128,48 +177,125 @@ pub struct zarya_tts_stream {
     busy: AtomicBool,
 }
 
+unsafe fn read_cstr_opt(raw: *const c_char, field: &str) -> Result<Option<String>, c_int> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    match CStr::from_ptr(raw).to_str() {
+        Ok(s) if s.is_empty() => Ok(None),
+        Ok(s) => Ok(Some(s.to_string())),
+        Err(_) => {
+            set_error(&format!("params.{field} is not valid UTF-8"));
+            Err(ZARYA_TTS_ERR_INVALID)
+        }
+    }
+}
+
 unsafe fn params_to_rust(p: *const zarya_tts_params) -> Result<SynthParams, c_int> {
     if p.is_null() {
         set_error("params is null");
         return Err(ZARYA_TTS_ERR_INVALID);
     }
-    let p = &*p;
-    if p.struct_size as usize != std::mem::size_of::<zarya_tts_params>() {
-        set_error("params struct_size mismatch (call zarya_tts_params_init)");
+    const LEGACY_SIZE: usize = std::mem::size_of::<zarya_tts_params_v01>();
+    const CURRENT_SIZE: usize = std::mem::size_of::<zarya_tts_params>();
+    let struct_size = ptr::read(p as *const u32) as usize;
+    if struct_size < LEGACY_SIZE || (struct_size > LEGACY_SIZE && struct_size < CURRENT_SIZE) {
+        set_error(
+            "params struct_size mismatch (call zarya_tts_params_init; legacy 0.1 layout accepted)",
+        );
         return Err(ZARYA_TTS_ERR_INVALID);
     }
-    let voice = if p.voice.is_null() {
-        String::new()
+    let fields = if struct_size == LEGACY_SIZE {
+        let q = ptr::read_unaligned(p as *const zarya_tts_params_v01);
+        (
+            q.voice,
+            q.dict_path,
+            q.rate,
+            q.pitch,
+            q.tone,
+            q.volume,
+            q.chunk_samples,
+            q.jobs,
+            ptr::null(),
+            ptr::null(),
+            0u32,
+            0.0f32,
+            1.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            1.0f32,
+        )
     } else {
-        match CStr::from_ptr(p.voice).to_str() {
-            Ok(s) => s.to_string(),
-            Err(_) => {
-                set_error("params.voice is not valid UTF-8");
-                return Err(ZARYA_TTS_ERR_INVALID);
-            }
-        }
+        let q = ptr::read_unaligned(p);
+        (
+            q.voice,
+            q.dict_path,
+            q.rate,
+            q.pitch,
+            q.tone,
+            q.volume,
+            q.chunk_samples,
+            q.jobs,
+            q.preset,
+            q.persona,
+            q.flags,
+            q.pitch_semitones,
+            q.formant_scale,
+            q.eq_low_db,
+            q.eq_presence_db,
+            q.eq_high_db,
+            q.breath_db,
+            q.pause_scale,
+        )
     };
-    let dict_path = if p.dict_path.is_null() {
-        None
-    } else {
-        match CStr::from_ptr(p.dict_path).to_str() {
-            Ok(s) if s.is_empty() => None,
-            Ok(s) => Some(s.to_string()),
-            Err(_) => {
-                set_error("params.dict_path is not valid UTF-8");
-                return Err(ZARYA_TTS_ERR_INVALID);
-            }
-        }
+    let (
+        voice_ptr,
+        dict_ptr,
+        rate,
+        pitch,
+        tone,
+        volume,
+        chunk_samples,
+        jobs,
+        preset_ptr,
+        persona_ptr,
+        flags,
+        pitch_semitones,
+        formant_scale,
+        eq_low_db,
+        eq_presence_db,
+        eq_high_db,
+        breath_db,
+        pause_scale,
+    ) = fields;
+    let voice = match read_cstr_opt(voice_ptr, "voice")? {
+        Some(v) => v,
+        None => String::new(),
     };
+    let dict_path = read_cstr_opt(dict_ptr, "dict_path")?;
+    let preset = read_cstr_opt(preset_ptr, "preset")?.unwrap_or_default();
+    let persona = read_cstr_opt(persona_ptr, "persona")?.unwrap_or_default();
     Ok(SynthParams {
         voice,
         dict_path,
-        rate: p.rate,
-        pitch: p.pitch,
-        tone: p.tone,
-        volume: p.volume,
-        chunk_samples: p.chunk_samples as usize,
-        jobs: p.jobs as usize,
+        preset,
+        persona,
+        pitch_semitones,
+        formant_scale,
+        eq_low_db,
+        eq_presence_db,
+        eq_high_db,
+        breath_db,
+        pause_scale,
+        style_mask: flags,
+        rate,
+        pitch,
+        tone,
+        volume,
+        chunk_samples: chunk_samples as usize,
+        jobs: jobs as usize,
     })
 }
 
@@ -181,6 +307,11 @@ pub extern "C" fn zarya_tts_abi_version() -> c_uint {
 #[no_mangle]
 pub extern "C" fn zarya_tts_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char
+}
+
+#[no_mangle]
+pub extern "C" fn zarya_tts_preset_names() -> *const c_char {
+    style::default_preset_list_cstr().as_ptr()
 }
 
 #[no_mangle]
@@ -472,6 +603,9 @@ pub unsafe extern "C" fn zarya_tts_stream_new(
             Ok(p) => p,
             Err(code) => return code,
         };
+        if let Err(e) = (*engine).inner.resolve_style(&rust_params) {
+            return map_error(e);
+        }
         let handle = Box::new(zarya_tts_stream {
             engine: Arc::clone(&(*engine).inner),
             params: rust_params,

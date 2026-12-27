@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use crate::g2p::{self, Dictionary};
 use crate::psola::{self, JoinScratch, PsolaScratch};
 use crate::selector::{self, SelectScratch};
+use crate::style::{self, PresetTable, StyleConfig};
 use crate::unitdb::UnitDb;
 
 pub const SAMPLE_RATE: u32 = 22050;
@@ -23,6 +24,23 @@ const SENTENCE_GAP_MS: u32 = 650;
 pub struct SynthParams {
     pub voice: String,
     pub dict_path: Option<String>,
+    /// Timbre preset/persona name; empty means neutral.  Takes precedence
+    /// over `persona` when non-empty.
+    pub preset: String,
+    /// Alias for `preset`, used when `preset` is empty.
+    pub persona: String,
+    /// Explicit pitch offset in semitones added on top of `pitch` and the
+    /// preset value; non-zero overrides the preset field unless masked off.
+    pub pitch_semitones: f32,
+    pub formant_scale: f32,
+    pub eq_low_db: f32,
+    pub eq_presence_db: f32,
+    pub eq_high_db: f32,
+    /// Breath noise in dB relative to voiced RMS; 0.0 disables.
+    pub breath_db: f32,
+    pub pause_scale: f32,
+    /// Explicit style-field override bits (`style::FLAG_*`).
+    pub style_mask: u32,
     pub rate: f32,
     pub pitch: f32,
     pub tone: f32,
@@ -36,6 +54,16 @@ impl Default for SynthParams {
         Self {
             voice: String::new(),
             dict_path: None,
+            preset: String::new(),
+            persona: String::new(),
+            pitch_semitones: 0.0,
+            formant_scale: 1.0,
+            eq_low_db: 0.0,
+            eq_presence_db: 0.0,
+            eq_high_db: 0.0,
+            breath_db: 0.0,
+            pause_scale: 1.0,
+            style_mask: 0,
             rate: 1.0,
             pitch: 1.0,
             tone: 0.0,
@@ -87,6 +115,7 @@ impl SynthParams {
 pub enum SynthError {
     Cancelled,
     Io(String),
+    Invalid(String),
     Synth(String),
 }
 
@@ -95,6 +124,7 @@ impl std::fmt::Display for SynthError {
         match self {
             SynthError::Cancelled => write!(f, "cancelled"),
             SynthError::Io(s) => write!(f, "io error: {s}"),
+            SynthError::Invalid(s) => write!(f, "invalid parameter: {s}"),
             SynthError::Synth(s) => write!(f, "synthesis error: {s}"),
         }
     }
@@ -107,6 +137,7 @@ pub struct VoicePack {
     pub language: String,
     pub sample_rate: u32,
     pub version: String,
+    pub presets: PresetTable,
     pub unitdb: UnitDb,
     samples: File,
 }
@@ -157,12 +188,14 @@ impl VoicePack {
         let samples_path = dir.join("samples.pcm");
         let samples = File::open(&samples_path)
             .map_err(|e| SynthError::Io(format!("open {}: {e}", samples_path.display())))?;
+        let presets = PresetTable::load_pack(dir).map_err(SynthError::Synth)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             name,
             language,
             sample_rate,
             version,
+            presets,
             unitdb,
             samples,
         })
@@ -278,6 +311,103 @@ impl SynthEngine {
         &self.pack.version
     }
 
+    pub fn presets(&self) -> &PresetTable {
+        &self.pack.presets
+    }
+
+    /// Canonical preset names: built-ins in fixed order, then pack additions.
+    pub fn preset_names(&self) -> Vec<String> {
+        self.pack.presets.names()
+    }
+
+    /// Resolve a preset name plus explicit style overrides into a clamped
+    /// DSP configuration.  Invalid preset names fail listing available ones.
+    pub fn resolve_style(&self, params: &SynthParams) -> Result<StyleConfig, SynthError> {
+        let preset_name = if !params.preset.trim().is_empty() {
+            params.preset.trim()
+        } else {
+            params.persona.trim()
+        };
+        let mut style = if preset_name.is_empty() {
+            StyleConfig::default()
+        } else {
+            self.pack
+                .presets
+                .resolve(preset_name)
+                .map_err(SynthError::Invalid)?
+        };
+        let mask = params.style_mask;
+        if mask & style::FLAG_FORMANT_SET != 0
+            || (params.formant_scale.is_finite() && (params.formant_scale - 1.0).abs() > 1e-6)
+        {
+            style.formant_scale = if params.formant_scale.is_finite() && params.formant_scale > 0.0
+            {
+                params.formant_scale
+            } else {
+                1.0
+            };
+        }
+        if mask & style::FLAG_EQ_LOW_SET != 0
+            || (params.eq_low_db.is_finite() && params.eq_low_db.abs() > 1e-6)
+        {
+            style.eq_low_db = if params.eq_low_db.is_finite() {
+                params.eq_low_db
+            } else {
+                0.0
+            };
+        }
+        if mask & style::FLAG_EQ_PRESENCE_SET != 0
+            || (params.eq_presence_db.is_finite() && params.eq_presence_db.abs() > 1e-6)
+        {
+            style.eq_presence_db = if params.eq_presence_db.is_finite() {
+                params.eq_presence_db
+            } else {
+                0.0
+            };
+        }
+        if mask & style::FLAG_EQ_HIGH_SET != 0
+            || (params.eq_high_db.is_finite() && params.eq_high_db.abs() > 1e-6)
+        {
+            style.eq_high_db = if params.eq_high_db.is_finite() {
+                params.eq_high_db
+            } else {
+                0.0
+            };
+        }
+        if mask & style::FLAG_BREATH_SET != 0
+            || (params.breath_db.is_finite() && params.breath_db.abs() > 1e-6)
+        {
+            style.breath_db = if params.breath_db.is_finite() {
+                if params.breath_db >= 0.0 {
+                    0.0
+                } else {
+                    params.breath_db
+                }
+            } else {
+                0.0
+            };
+        }
+        if mask & style::FLAG_PAUSE_SET != 0
+            || (params.pause_scale.is_finite() && (params.pause_scale - 1.0).abs() > 1e-6)
+        {
+            style.pause_scale = if params.pause_scale.is_finite() && params.pause_scale > 0.0 {
+                params.pause_scale
+            } else {
+                1.0
+            };
+        }
+        if mask & style::FLAG_PITCH_SEMITONES_SET != 0
+            || (params.pitch_semitones.is_finite() && params.pitch_semitones.abs() > 1e-6)
+        {
+            style.pitch_semitones = if params.pitch_semitones.is_finite() {
+                params.pitch_semitones
+            } else {
+                0.0
+            };
+        }
+        Ok(style.clamped())
+    }
+
     fn load_optional_dict(&self, params: &SynthParams) -> Result<Option<Dictionary>, SynthError> {
         let Some(dp) = params.dict_path.as_deref() else {
             return Ok(None);
@@ -304,6 +434,7 @@ impl SynthEngine {
         F: FnMut(&[i16]) -> bool,
     {
         let params = params.normalized();
+        let style = self.resolve_style(&params)?;
         let owned = self.load_optional_dict(&params)?;
         let dict: &Dictionary = owned.as_ref().unwrap_or(&self.dict);
         let phrases = parse_phrases(text, dict);
@@ -312,7 +443,7 @@ impl SynthEngine {
         }
         let mut sc = Scratch::default();
         let mut sink = Sink::new(params.chunk_samples, cancel, &mut cb);
-        self.run_phrases(&phrases, &params, &mut sc, &mut sink)?;
+        self.run_phrases(&phrases, &params, &style, &mut sc, &mut sink)?;
         sink.finish()
     }
 
@@ -334,6 +465,7 @@ impl SynthEngine {
         if params.jobs <= 1 {
             return self.synthesize_vec(text, &params);
         }
+        let style = self.resolve_style(&params)?;
         let owned = self.load_optional_dict(&params)?;
         let dict: &Dictionary = owned.as_ref().unwrap_or(&self.dict);
         let phrases = parse_phrases(text, dict);
@@ -374,7 +506,7 @@ impl SynthEngine {
                         };
                         let mut sink =
                             Sink::new(params.chunk_samples.max(4096), None, &mut collect);
-                        match self.run_phrases(&sub, &params, &mut sc, &mut sink) {
+                        match self.run_phrases(&sub, &params, &style, &mut sc, &mut sink) {
                             Ok(trail_len) => sink.finish().map(|_| (seg_out, trail_len, lead_len)),
                             Err(e) => Err(e),
                         }
@@ -383,9 +515,12 @@ impl SynthEngine {
                 });
             }
         });
-        let sr = self.pack.sample_rate as f64;
-        let gap_samples =
-            (SENTENCE_GAP_MS as f64 * sr / 1000.0 / params.rate as f64).round() as usize;
+        let gap_samples = scaled_gap_samples(
+            SENTENCE_GAP_MS as f64,
+            self.pack.sample_rate,
+            &params,
+            &style,
+        );
         let mut out = Vec::new();
         let mut segments: Vec<Option<(Vec<i16>, usize, usize)>> = Vec::with_capacity(nseg);
         for slot in &results {
@@ -413,6 +548,7 @@ impl SynthEngine {
         &self,
         phrases: &[Phrase],
         params: &SynthParams,
+        style: &StyleConfig,
         sc: &mut Scratch,
         sink: &mut Sink<'_, F>,
     ) -> Result<usize, SynthError>
@@ -424,19 +560,23 @@ impl SynthEngine {
             sink.check_cancel()?;
             let seg_start = pi == 0 || phrases[pi - 1].is_seg_end || phrases[pi - 1].seg != ph.seg;
             let emit_lead = seg_start;
-            let trail_len = self.run_phrase(ph, params, sc, sink, emit_lead)?;
+            let trail_len = self.run_phrase(ph, params, style, sc, sink, emit_lead)?;
             last_trail = trail_len;
             if pi + 1 < phrases.len() {
                 let next = &phrases[pi + 1];
-                let sr = self.pack.sample_rate as f64;
                 let silence = if ph.is_seg_end {
-                    let gap = (SENTENCE_GAP_MS as f64 * sr / 1000.0 / params.rate as f64).round()
-                        as usize;
+                    let gap = scaled_gap_samples(
+                        SENTENCE_GAP_MS as f64,
+                        self.pack.sample_rate,
+                        params,
+                        style,
+                    );
                     let lead = self.boundary_len(next, true);
                     gap.saturating_sub(trail_len).saturating_sub(lead)
                 } else {
                     let gap_ms = ph.pause_ms.unwrap_or(0);
-                    let gap = (gap_ms as f64 * sr / 1000.0 / params.rate as f64).round() as usize;
+                    let gap =
+                        scaled_gap_samples(gap_ms as f64, self.pack.sample_rate, params, style);
                     gap.saturating_sub(trail_len)
                 };
                 sink.push_silence(silence)?;
@@ -449,6 +589,7 @@ impl SynthEngine {
         &self,
         ph: &Phrase,
         params: &SynthParams,
+        style: &StyleConfig,
         sc: &mut Scratch,
         sink: &mut Sink<'_, F>,
         emit_lead: bool,
@@ -561,10 +702,20 @@ impl SynthEngine {
             );
         }
         sc.group = phrase;
+        // Persona formant warp runs pre-PSOLA (zero added stream lookahead).
+        if (style.formant_scale - 1.0).abs() > 0.003 {
+            style::formant_warp(&mut sc.group, sr, style.formant_scale);
+            if let Some(c) = cancel {
+                if c.load(Ordering::Relaxed) {
+                    return Err(SynthError::Cancelled);
+                }
+            }
+        }
         if std::env::var_os("ZARYA_NO_PSOLA").is_some() {
             sc.group_shape.clear();
             sc.group_shape.extend_from_slice(&sc.group);
         } else {
+            let pitch_mul = params.pitch * style.pitch_multiplier();
             psola::apply_pitch_contour_abs_into(
                 &sc.group,
                 sr,
@@ -577,14 +728,19 @@ impl SynthEngine {
                         base_f0,
                         ph,
                         &spans,
-                        params,
+                        pitch_mul,
                     )
                 },
                 &mut sc.psola,
                 &mut sc.group_shape,
             );
         }
-        apply_fx(&mut sc.group_shape, params);
+        // Post-PSOLA persona chain: breath -> EQ -> tone/gain/soft limiter.
+        if style.breath_db < -0.01 {
+            style::mix_breath(&mut sc.group_shape, sr, style.breath_db, phrase_seed(ph));
+        }
+        style::apply_eq(&mut sc.group_shape, sr, style);
+        style::apply_output(&mut sc.group_shape, params.volume, params.tone);
         if let Some(c) = cancel {
             if c.load(Ordering::Relaxed) {
                 return Err(SynthError::Cancelled);
@@ -767,8 +923,27 @@ impl<'a, F: FnMut(&[i16]) -> bool> Sink<'a, F> {
     }
 }
 
-fn apply_fx(buf: &mut [i16], params: &SynthParams) {
-    psola::apply_tone_gain(buf, params.volume, params.tone);
+fn scaled_gap_samples(ms: f64, sr: u32, params: &SynthParams, style: &StyleConfig) -> usize {
+    (ms * sr as f64 / 1000.0 * style.pause_scale as f64 / params.rate as f64).round() as usize
+}
+
+fn phrase_seed(ph: &Phrase) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &c in &ph.chars {
+        h ^= c as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h ^= ph.seg as u32;
+    h = h.wrapping_mul(0x0100_0193);
+    h ^= ph.pause_ms.unwrap_or(0);
+    h = h.wrapping_mul(0x0100_0193);
+    h ^= (ph.question as u32) << 1 | (ph.exclaim as u32);
+    h = h.wrapping_mul(0x0100_0193);
+    if h == 0 {
+        1
+    } else {
+        h
+    }
 }
 
 fn piecewise(pts: &[(f32, f32)], x: f32) -> f32 {
@@ -793,7 +968,7 @@ fn pitch_target(
     base_f0: f32,
     ph: &Phrase,
     spans: &[PhoneSpan],
-    params: &SynthParams,
+    pitch_mul: f32,
 ) -> f32 {
     let pos = ((sample - speech_start) / speech_len.max(1.0)).clamp(0.0, 1.0) as f32;
     let shape = if ph.question {
@@ -819,7 +994,7 @@ fn pitch_target(
             break;
         }
     }
-    (base_f0 * (shape + bump) * params.pitch).clamp(60.0, 500.0)
+    (base_f0 * (shape + bump) * pitch_mul).clamp(60.0, 500.0)
 }
 
 fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {

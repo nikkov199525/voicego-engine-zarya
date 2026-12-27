@@ -3,9 +3,9 @@
 **zarya** is an independent, dependency-free, clean-room Russian text-to-speech
 engine written in Rust: a streaming unit-selection synthesizer with
 pitch-synchronous concatenation (TD-PSOLA), a built-in Russian G2P/lexicon
-frontend, runtime SIMD dispatch, optional sentence-parallel synthesis and a
-stable C ABI v1 (`zarya_tts_*`). The default voice is **`sonya`** (Russian,
-22,050 Hz mono S16LE).
+frontend, runtime SIMD dispatch, optional sentence-parallel synthesis, bounded
+persona/timbre presets and a stable C ABI v1 (`zarya_tts_*`). The default voice
+is **`sonya`** (Russian, 22,050 Hz mono S16LE).
 
 The crate ships **no voice data**: audio samples, the unit database and
 metadata live in an external voice pack directory (see
@@ -59,20 +59,52 @@ zarya-tts --pack /path/to/sonya --text "Привет" --out hello.wav --stream -
 zarya-tts --pack /path/to/sonya --text "Привет" --out hello.wav --rate 1.2 --pitch 1.1 --tone 0.2 --volume 1.0
 zarya-tts --pack /path/to/sonya --text "необычноеслово" --print-phones
 zarya-tts --pack /path/to/sonya --text "Привет" --dict custom_dict.tsv --out hello.wav
+zarya-tts --pack /path/to/sonya --text "Привет" --preset warm --out warm.wav
+zarya-tts --list-presets
+zarya-tts --pack /path/to/sonya --text "Привет" --preset bright --eq-low 1.5 --out bright.wav
 ```
 
 Options: `--pack DIR`, `--voice NAME`, `--text TEXT`, `--text-file FILE`,
-`--out WAV`, `--dict PATH`, `--rate R`, `--pitch P`, `--tone T`, `--volume V`,
-`--chunk N`, `--jobs N`, `--stream`, `--cancel-chunks N`, `--print-phones`,
-`--dump-plan`, `--simd`, `--version`, `--help`.
+`--out WAV`, `--dict PATH`, `--preset NAME`, `--persona NAME`,
+`--list-presets`, `--pitch-semitones ST`, `--formant F`, `--eq-low DB`,
+`--eq-presence DB`, `--eq-high DB`, `--breath-db DB`, `--pause-scale F`,
+`--rate R`, `--pitch P`, `--tone T`, `--volume V`, `--chunk N`, `--jobs N`,
+`--stream`, `--cancel-chunks N`, `--print-phones`, `--dump-plan`, `--simd`,
+`--version`, `--help`.
 
 Controls are clamped to safe ranges: rate 0.4–4.0, pitch 0.5–2.0, tone
--1.0–1.0, volume 0.0–4.0. `--cancel-chunks N` cancels after N callbacks and
-exits with status 3; `--stream` reports init time, total synthesis time,
-callback count and first-callback latency. `--print-phones` shows raw phones
-from the frontend, `--dump-plan` prints the phrase plan, `--simd` reports the
-selected overlap-add backend, and `--dict PATH` overlays a custom dictionary
-file or directory.
+-1.0–1.0, volume 0.0–4.0; persona controls pitch_semitones -5…+7,
+formant_scale 0.90–1.10, EQ low/high ±3 dB, presence ±2.5 dB, breath_db
+-30…-12 dB (0 disables), pause_scale 0.5–1.5. `--cancel-chunks N` cancels
+after N callbacks and exits with status 3; `--stream` reports init time, total
+synthesis time, callback count and first-callback latency. `--print-phones`
+shows raw phones from the frontend, `--dump-plan` prints the phrase plan,
+`--simd` reports the selected overlap-add backend, and `--dict PATH` overlays
+a custom dictionary file or directory. `--list-presets` prints canonical
+preset names (including pack-defined personas when a pack is opened);
+`--preset`/`--persona` select a timbre preset, and explicit style flags
+override the preset fields.
+
+## Personas and presets
+
+A **persona** is a deterministic, bounded DSP transform applied at synthesis
+time on top of a voice. The built-in canonical presets are `neutral` (default),
+`warm`, `bright`, `soft`, `young`, `deep`, `radio`, `resonant`, `whisper`,
+`velvet`, `warmbreath` and `softlow`; aliases are `none`/`default`→`neutral`,
+`youthful`→`young`, `smooth`→`velvet`, `warm+breath`/`warm-breath`/
+`warm_breath`→`warmbreath`, `soft+low`/`soft-low`/`soft_low`→`softlow`.
+Unknown names fail with an error listing the available presets. A pack may
+override or add personas with an optional `presets.toml` file (validated when
+the pack is opened; see [docs/VOICE_PACK.md](docs/VOICE_PACK.md)).
+
+The chain runs per phrase in this order: unit selection and joining →
+formant spectral-envelope warp (pre-PSOLA, no added lookahead) → TD-PSOLA
+duration/F0 including preset `pitch_semitones` → envelope-shaped breath noise
+(on voiced regions) → three-band biquad EQ (low shelf ~200 Hz, presence peak
+~3 kHz, high shelf ~5 kHz) → tone/gain and soft limiter → PCM chunks. Neutral
+rendering bypasses every style stage. All stages are deterministic and safe
+for streaming, cancellation and sentence-parallel synthesis; output peaks stay
+below full scale (`<= 0.99`, no hard clips).
 
 ## Dictionaries
 
@@ -96,12 +128,17 @@ headers, loading order and error handling.
 
 `include/zarya_tts.h` exposes opaque engine and stream handles, parameter
 initialization helpers, streaming PCM callbacks, thread-safe stream
-cancellation, JSON voice listing and error strings:
+cancellation, JSON voice listing, preset listing (`zarya_tts_preset_names`)
+and error strings. `zarya_tts_params` was extended backward-compatibly in
+0.2.0 with `preset`/`persona`, override `flags`, `pitch_semitones`,
+`formant_scale`, `eq_*_db`, `breath_db` and `pause_scale`; callers built with
+the 0.1 layout (legacy `struct_size`) still work with neutral persona defaults:
 
 ```c
 zarya_tts_engine *eng = NULL;
 zarya_tts_params p;
 zarya_tts_params_init_low_latency(&p);
+p.preset = "warm";  /* optional; NULL/"" = neutral, persona is the alias */
 zarya_tts_engine_new("/path/to/sonya", &eng);
 zarya_tts_stream *st = NULL;
 zarya_tts_stream_new(eng, &p, &st);
@@ -124,14 +161,17 @@ negative `ZARYA_TTS_ERR_*` codes with a thread-local message from
 | `src/psola.rs` | phase-aligned COLA unit joins and TD-PSOLA target-F0 shaping around the voice base F0 |
 | `src/simd.rs` | runtime CPU dispatch for overlap-add (`AVX2`/`SSE2`/`NEON`/scalar) |
 | `src/synth.rs` | pack loader, phrase planning, streaming sink, parallel sentence synthesis |
+| `src/style.rs` | bounded persona DSP: presets/aliases, pack `presets.toml` validation, STFT formant warp, biquad EQ, breath noise, soft limiter |
 | `src/unitdb.rs` | binary unit database loader/lookup with bounds-checked records and allocation-free lookup |
 | `src/ffi.rs` | stable `zarya_tts_*` C ABI v1 |
 
 Synthesis pipeline: normalize/G2P -> per-phrase raw phones -> per-phone left/right
 half selection from the unit database -> corpus slices joined with period-aligned
-Hann/COLA crossfades or sample-exact paired halves -> phrase-level TD-PSOLA F0
-contour, tone and gain -> chunked PCM callback. Long texts split at sentence
-boundaries for `--jobs > 1` produce sample-identical output to sequential mode.
+Hann/COLA crossfades or sample-exact paired halves -> persona formant warp ->
+phrase-level TD-PSOLA F0 contour (including preset pitch) -> breath noise ->
+EQ biquads -> tone/gain/soft limiter -> chunked PCM callback. Long texts split
+at sentence boundaries for `--jobs > 1` produce sample-identical output to
+sequential mode.
 
 ## Tests, benchmarks and gates
 
@@ -147,7 +187,9 @@ scripts/quality_gate.py --pair own.wav:ref.wav ...
 Tests cover G2P raw phones and reductions, dictionary overlays and error paths,
 unit database bounds/truncation, SIMD scalar equivalence, PSOLA pitch/duration,
 streaming chunking, callback/concurrent cancellation, parallel/sequential
-equivalence, controls and C ABI lifecycle. Objective quality metrics (duration,
+equivalence, controls, preset parsing/aliases/clamping, pack persona
+validation, DSP bounds/determinism, objective F0/formant/EQ/breath effects and
+C ABI lifecycle/presets/legacy layout. Objective quality metrics (duration,
 log-band correlation, DTW, envelope, F0, clicks/shimmer) live in
 `tools/metrics.py` and `scripts/quality_gate.py`. Pack-dependent tests skip
 with a clear note when no pack is available.

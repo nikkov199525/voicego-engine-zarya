@@ -7,7 +7,7 @@ Usage:
                              [--repo Ravino/voicego-engine-zarya]
 
 Produces, in OUTDIR:
-  zarya-voice-<id>-<version>.tar.gz           (meta.tsv, unitdb.dat, samples.pcm)
+  zarya-voice-<id>-<version>.tar.gz           (meta.tsv, unitdb.dat, samples.pcm, optional presets.toml)
   zarya-voice-<id>-<version>.tar.gz.sha256    (sha256sum sidecar)
   zarya-voice-<id>-<version>.manifest.json    (per-pack manifest, schema 1)
   voicepacks-manifest.json                    (combined release manifest)
@@ -34,6 +34,8 @@ import tempfile
 from pathlib import Path
 
 PACK_FILES = ("meta.tsv", "unitdb.dat", "samples.pcm")
+OPTIONAL_PACK_FILES = ("presets.toml",)
+ALLOWED_PACK_FILES = PACK_FILES + OPTIONAL_PACK_FILES
 FILE_MODE = 0o644
 FIXED_MTIME = 0
 MAX_FILE = 2 << 30
@@ -123,7 +125,7 @@ def collect_pack(pack_dir: Path) -> dict[str, bytes]:
     for item in sorted(pack_dir.iterdir(), key=lambda p: p.name):
         if item.name.startswith("."):
             continue
-        if item.name not in PACK_FILES:
+        if item.name not in ALLOWED_PACK_FILES:
             fail(f"unexpected entry in pack directory: {item.name!r}")
         st = item.lstat()
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -155,6 +157,11 @@ def validate_pack(pack_id: str, entries: dict[str, bytes], label: str) -> dict:
         fail(f"{label}: unitdb.dat is empty")
     if len(entries["samples.pcm"]) < 2:
         fail(f"{label}: samples.pcm is empty")
+    if "presets.toml" in entries:
+        try:
+            entries["presets.toml"].decode("utf-8")
+        except UnicodeDecodeError:
+            fail(f"{label}: presets.toml is not valid UTF-8")
     return {"fields": fields, "sample_rate": rate}
 
 
@@ -196,7 +203,7 @@ def write_json(path: Path, doc: dict) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--pack", required=True, help="voice pack directory (meta.tsv, unitdb.dat, samples.pcm)")
+    ap.add_argument("--pack", required=True, help="voice pack directory (meta.tsv, unitdb.dat, samples.pcm, optional presets.toml)")
     ap.add_argument("--outdir", default="release-assets", help="output directory (default: release-assets)")
     ap.add_argument("--id", default="sonya", help="voice id (default: sonya)")
     ap.add_argument("--version", default="1.0.0", help="asset version (default: 1.0.0)")
@@ -228,7 +235,8 @@ def main() -> int:
     os.chmod(sidecar_path, FILE_MODE)
 
     files = []
-    for name in PACK_FILES:
+    ordered_names = PACK_FILES + tuple(n for n in OPTIONAL_PACK_FILES if n in entries)
+    for name in ordered_names:
         data = entries[name]
         files.append({"path": name, "size": len(data), "sha256": sha256_bytes(data)})
     manifest_name = f"{asset_id}-{args.version}.manifest.json"

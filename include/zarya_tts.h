@@ -20,6 +20,17 @@ extern "C" {
 
 #define ZARYA_TTS_ABI_VERSION 1u
 
+/* Explicit style-field override bits for zarya_tts_params.flags.  A
+ * non-neutral style field overrides the named preset even without its flag;
+ * the matching bit forces an explicit value, including the neutral default. */
+#define ZARYA_TTS_PARAM_FORMANT_SET        0x1u
+#define ZARYA_TTS_PARAM_EQ_LOW_SET         0x2u
+#define ZARYA_TTS_PARAM_EQ_PRESENCE_SET    0x4u
+#define ZARYA_TTS_PARAM_EQ_HIGH_SET        0x8u
+#define ZARYA_TTS_PARAM_BREATH_SET         0x10u
+#define ZARYA_TTS_PARAM_PAUSE_SET          0x20u
+#define ZARYA_TTS_PARAM_PITCH_SEMITONES_SET 0x40u
+
 enum {
     ZARYA_TTS_OK = 0,
     ZARYA_TTS_ERR_INVALID = -1,
@@ -41,7 +52,7 @@ typedef int (*zarya_tts_pcm_callback)(
     void *userdata);
 
 typedef struct zarya_tts_params {
-    uint32_t struct_size;   /* must equal sizeof(zarya_tts_params) */
+    uint32_t struct_size;   /* sizeof(zarya_tts_params), or legacy v0.1 size */
     const char *voice;      /* optional, NULL selects the pack voice */
     const char *dict_path;  /* optional dictionary file or directory */
     float rate;             /* 1.0 default, clamped to [0.4, 4.0] */
@@ -51,10 +62,27 @@ typedef struct zarya_tts_params {
     uint32_t chunk_samples; /* callback chunk, default 512, low-latency 256 */
     uint32_t jobs;          /* reserved parallel hint, default 1 */
     uint32_t reserved[4];   /* must be zero */
+    /* Fields below were appended in 0.2.0 with backward-compatible
+     * struct_size handling: callers built against the 0.1 header (smaller
+     * struct_size) still work and receive neutral persona defaults. */
+    uint32_t flags;          /* ZARYA_TTS_PARAM_* override bits */
+    const char *preset;      /* timbre preset/persona; NULL/"" = neutral */
+    const char *persona;     /* alias for preset, used when preset NULL/"" */
+    float pitch_semitones;   /* 0.0 default, clamped [-5.0, 7.0] */
+    float formant_scale;     /* 1.0 default, clamped [0.90, 1.10] */
+    float eq_low_db;         /* 0.0 default, low shelf ~200 Hz, [-3.0, 3.0] */
+    float eq_presence_db;    /* 0.0 default, peak ~3 kHz, [-2.5, 2.5] */
+    float eq_high_db;        /* 0.0 default, high shelf ~5 kHz, [-3.0, 3.0] */
+    float breath_db;         /* 0.0 off; negative dB rel. voiced RMS, [-30,-12] */
+    float pause_scale;       /* 1.0 default, clamped [0.5, 1.5] */
 } zarya_tts_params;
 
 uint32_t zarya_tts_abi_version(void);
 const char *zarya_tts_version(void);
+/* Comma-separated canonical built-in preset names as a static string:
+ * neutral,warm,bright,soft,young,deep,radio,resonant,whisper,velvet,
+ * warmbreath,softlow (aliases are accepted by preset/persona). */
+const char *zarya_tts_preset_names(void);
 /* Last error message on the calling thread (valid until the next FFI call). */
 const char *zarya_tts_last_error(void);
 

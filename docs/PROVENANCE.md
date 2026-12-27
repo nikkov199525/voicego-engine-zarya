@@ -20,6 +20,9 @@ The synthesis engine uses:
 - original unit selection scoring, phase-aligned Hann/COLA concatenation and
   TD-PSOLA around a fixed voice base F0 (205 Hz);
 - original streaming/sink logic and C ABI wrappers;
+- original bounded persona DSP: cepstrally smoothed STFT spectral-envelope
+  formant warp, RBJ-style biquad low-shelf/presence/high-shelf EQ,
+  envelope-shaped deterministic breath noise and a soft output limiter;
 - hand-written Rust SIMD intrinsics and scalar reference paths.
 
 ## Dictionaries

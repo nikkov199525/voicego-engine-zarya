@@ -36,6 +36,7 @@ libzarya_tts.so
 zarya-tts
 include/zarya_tts.h
 README.md
+CHANGELOG.md
 LICENSE
 LICENSE-MIT
 LICENSE-APACHE
@@ -73,6 +74,7 @@ the engine workflow.
 
 A voice pack is external data and is never committed to git. Package a clean
 directory containing exactly `meta.tsv`, `unitdb.dat` and `samples.pcm`
+(plus optional `presets.toml` for pack-defined personas; see `VOICE_PACK.md`)
 (regular files, no symlinks):
 
 ```sh
@@ -131,7 +133,7 @@ All temporary files and build outputs stay under the repository (`target/`,
 git. Do not build the arm64 bundle locally; the release workflow matrix
 handles it.
 
-## Local verification record (2026-12-27)
+## Local verification record — 0.1.0 (2026-12-27)
 
 - Toolchain: project-local rustc/cargo 1.101.0 (`stable-x86_64-unknown-linux-gnu`).
 - `cargo fmt --all -- --check` and `cargo clippy --all-targets --locked`: clean
@@ -154,4 +156,39 @@ handles it.
   `3a9bb3ac757e11a91f5be0f481433f19fe9f7267deed4398ffbc4096a47e976f`;
   archive contains exactly `meta.tsv`, `unitdb.dat`, `samples.pcm`; sidecar,
   `SHA256SUMS` and manifest hashes verified.
+- arm64 was not built locally; the release workflow matrix handles it.
+
+## Local verification record — 0.2.0 (2026-12-27)
+
+- Toolchain: project-local rustc/cargo 1.101.0 (`stable-x86_64-unknown-linux-gnu`).
+- `cargo fmt --all -- --check`: clean. `cargo clippy --all-targets --locked`:
+  exit 0 (pre-existing style warnings only). `cargo build --release --locked`: ok.
+- `ZARYA_TEST_PACK=<real sonya pack> cargo test --release --locked`: 44 passed,
+  0 failed (15 + 5 + 5 + 5 + 6 + 5 + 3 across unit/integration targets,
+  including preset parsing/DSP/objective and FFI/preset tests).
+- `scripts/gate.sh` with the real pack: gate OK; C ABI smoke ok with presets
+  (`preset warm samples=29803 peak=30716`, `bright samples=29535 peak=31043`,
+  `whisper samples=29803 peak=31043`, deterministic hashes, aliases/persona,
+  invalid-preset error listing, legacy 0.1 `struct_size` accepted).
+- Synthetic pack C ABI smoke (`scripts/make_synthetic_pack.py` +
+  `scripts/ffi_c_test.sh`): `abi_smoke ok` with preset hashes differing from
+  neutral and peaks < 32767.
+- Bench (real pack, `examples/bench`): neutral stream first callback median
+  3.46 ms (RTF 0.002); preset warm/whisper/softlow first callback median
+  7.56 ms (RTF 0.004); parallel jobs=4 speedup 3.38x with sample-identical
+  output; SIMD overlap-add 7132.8 Msample-add/s (AVX2).
+- Real-pack listening renders under `/www/voicego/tmp/zarya-persona/out/`
+  (neutral, warm, bright, whisper, softlow) and objective analysis:
+  F0 -0.62 st (deep) vs +0.18 st (young); formant scale 1.08/0.92 shifts
+  spectral centroid 462/356 Hz vs neutral 411 Hz; high shelf +3 dB raises
+  5-8 kHz band ~+2.5 dB; breath -14 dB adds ~+8 dB in 5-8 kHz at -12 dB
+  residual; all preset peaks <= 32440 (no hard clips).
+- `scripts/package_release.sh linux-amd64 v0.2.0`: deterministic (two builds
+  byte-identical); bundle includes `CHANGELOG.md` and updated header/docs.
+  Release archive checksums are published in the GitHub release sidecars and
+  `SHA256SUMS` (the local dry-run checksum is not embedded here because this
+  file is itself part of the archive).
+- Voice pack data (`voicepacks-v1` asset) was not modified or repackaged;
+  optional `presets.toml` is backward compatible and existing three-file packs
+  package identically.
 - arm64 was not built locally; the release workflow matrix handles it.

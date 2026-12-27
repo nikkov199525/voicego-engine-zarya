@@ -64,6 +64,44 @@ fn main() {
         );
     }
 
+    // Persona/preset DSP throughput and first-callback latency.
+    for preset in ["warm", "whisper", "softlow"] {
+        let pp = SynthParams {
+            preset: preset.to_string(),
+            ..SynthParams::default()
+        };
+        let mut times = Vec::new();
+        let mut pcm_len = 0usize;
+        for _ in 0..5 {
+            let t = Instant::now();
+            let pcm = eng.synthesize_vec(long, &pp).unwrap();
+            pcm_len = pcm.len();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let ms = median(times);
+        let audio_ms = pcm_len as f64 * 1000.0 / eng.sample_rate() as f64;
+        let mut stream_params = SynthParams::low_latency();
+        stream_params.preset = preset.to_string();
+        let mut firsts = Vec::new();
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            let mut first = None;
+            eng.synthesize_with(long, &stream_params, None, |_c| {
+                if first.is_none() {
+                    first = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                true
+            })
+            .unwrap();
+            firsts.push(first.unwrap_or(-1.0));
+        }
+        println!(
+            "preset {preset}: median_ms={ms:.2} rtf={:.3} samples={pcm_len} stream_first_cb_median_ms={:.2}",
+            ms / audio_ms,
+            median(firsts)
+        );
+    }
+
     // Streaming first callback and cancel latency with the low-latency params.
     let low = SynthParams::low_latency();
     let mut first_ms = Vec::new();
