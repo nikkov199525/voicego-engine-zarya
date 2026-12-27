@@ -1,0 +1,22 @@
+[package]
+name = "zarya-engine"
+version = "0.1.0"
+edition = "2021"
+description = "zarya: independent clean-room Russian unit-selection speech synthesis engine (voice sonya, external voice packs)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ravino/voicego-engine-zarya"
+authors = ["Evgeniy Nekrasov <evgeniynekrasov@tutamail.com>"]
+
+[lib]
+name = "zarya_tts"
+path = "src/lib.rs"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "zarya-tts"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

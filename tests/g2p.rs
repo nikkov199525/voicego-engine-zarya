@@ -1,0 +1,123 @@
+use zarya_tts::g2p::{self, TargetItem};
+
+fn raw_lines(text: &str) -> Vec<String> {
+    let dict = g2p::builtin_dictionary();
+    let segs = g2p::text_to_segments(text, &dict);
+    let mut lines = Vec::new();
+    for seg in segs {
+        let mut out = String::new();
+        let mut cur: Vec<char> = Vec::new();
+        let mut fragments: Vec<String> = Vec::new();
+        for item in &seg.items {
+            match item {
+                TargetItem::Phone(tp) => {
+                    if tp.sym != "#" && !tp.sym.is_empty() {
+                        if let Some(c) = tp.sym.chars().next() {
+                            cur.push(c);
+                        }
+                    }
+                }
+                TargetItem::PauseMs(_) => {
+                    if !cur.is_empty() {
+                        g2p::apply_voicing_chars(&mut cur);
+                        fragments.push(format!("#{}#", cur.iter().collect::<String>()));
+                        cur.clear();
+                    }
+                }
+            }
+        }
+        if !cur.is_empty() {
+            g2p::apply_voicing_chars(&mut cur);
+            fragments.push(format!("#{}#", cur.iter().collect::<String>()));
+        }
+        out.push_str(&fragments.join("|"));
+        if seg.question {
+            out.push_str(" ?");
+        } else if seg.exclaim {
+            out.push_str(" !");
+        }
+        lines.push(out);
+    }
+    lines
+}
+
+fn raw_one(text: &str) -> String {
+    raw_lines(text).into_iter().next().unwrap_or_default()
+}
+
+#[test]
+fn raw_phones_known_words() {
+    let cases = [
+        ("Привет", "#pR$Vet#"),
+        ("мама", "#mam@#"),
+        ("тихо", "#Tix@#"),
+        ("столица", "#st^Lic@#"),
+        ("двадцать", "#dvac@T#"),
+        ("находится", "#n^xoD$c@#"),
+        ("пожалуйста", "#p^ZalJst@#"),
+        ("России", "#r^Ci#"),
+        ("сегодня", "#C$vodN$#"),
+        ("каша", "#kaSI#"),
+        ("улица", "#uL$c@#"),
+        ("язык", "#j$zyk#"),
+        ("твоя", "#tv^jA#"),
+        ("синяя", "#CiN$@#"),
+        ("что", "#Sto#"),
+        ("поезд", "#poj$st#"),
+        ("чисто", "#Qist@#"),
+    ];
+    for (text, want) in cases {
+        assert_eq!(raw_one(text), want, "text {text}");
+    }
+}
+
+#[test]
+fn natural_homograph_stress_default() {
+    assert_eq!(raw_one("дела"), "#D$la#");
+    assert_eq!(raw_one("Как дела?"), "#kagD$la# ?");
+}
+
+#[test]
+fn sibilant_and_ts_reduction() {
+    assert_eq!(raw_one("жара"), "#Z^ra#");
+    assert_eq!(raw_one("шары"), "#S^ry#");
+    assert_eq!(raw_one("жена"), "#ZIna#");
+    assert_eq!(raw_one("шоколад"), "#SIk^lat#");
+    assert_eq!(raw_one("цапля"), "#capL$#");
+    assert_eq!(raw_one("учиться"), "#JQic@#");
+}
+
+#[test]
+fn pause_and_punctuation_segments() {
+    assert_eq!(
+        raw_lines("Привет, как дела?"),
+        vec!["#pR$Vet#|#kagD$la# ?".to_string()]
+    );
+    assert_eq!(
+        raw_lines("Москва — столица России."),
+        vec!["#m^skva#|#st^Lic@r^Ci#".to_string()]
+    );
+    assert_eq!(raw_one("Как хорошо!"), "#kakx@r^So# !");
+}
+
+#[test]
+fn numbers_abbreviations_and_hyphen() {
+    let nums = raw_one("один два три");
+    assert_eq!(nums, "#^DindvatRi#");
+    let year = raw_one("В 2026 году мы поедем в Санкт-Петербург.");
+    assert!(year.contains("dvac@T"));
+    assert!(year.contains("SIstom"));
+    assert_eq!(
+        year.matches('#').count(),
+        2,
+        "hyphenated word stays one word: {year}"
+    );
+    let abbr = raw_one("т.д.");
+    assert!(!abbr.is_empty());
+    assert!(abbr.starts_with('#') && abbr.ends_with('#'));
+}
+
+#[test]
+fn voicing_assimilation_raw() {
+    assert_eq!(raw_one("в кафе"), "#fkaF$#");
+}

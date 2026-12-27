@@ -1,0 +1,104 @@
+# Dictionaries
+
+Zarya starts from a built-in Russian lexicon and overlays external dictionary
+files or directories (`--dict PATH` / `SynthParams::dict_path`, C
+`zarya_tts_params.dict_path`, or `ZARYA_DICT_DIR`). Overlays replace entries
+by key; new words are appended. Built-in files live in `dicts/`:
+
+| File | Purpose | Entries |
+|---|---|---:|
+| `ru_stress.tsv` | word stress lexicon | 4,039 |
+| `ru_stress_overlay.tsv` | common additions/fixes | 60 |
+| `ru_homographs.tsv` | context-sensitive stress rules | 211 |
+| `ru_abbreviations.tsv` | abbreviation expansions | 61 |
+| `ru_numbers.tsv` | Russian number forms | 109 |
+| `ru_pronunciation.tsv` | whole-word raw-phone exceptions | 8 |
+
+## Formats
+
+All files are UTF-8, comments start with `#`; empty lines are ignored. A file
+can use tab-separated TSV or the legacy line syntax noted below. A file may
+also contain section headers to mix kinds in one file:
+`[stress]`, `[pronunciation]`, `[homographs]`, `[abbreviations]`, `[numbers]`.
+Without headers, filenames `ru_stress*.tsv`, `ru_pronunciation*.tsv`,
+`ru_homographs*.tsv`, `ru_abbreviations*.tsv`, `ru_numbers*.tsv` select the
+kind; otherwise each line is inferred.
+
+### Stress
+
+```tsv
+word<TAB>N
+```
+
+`N` is the 1-based vowel ordinal in the lowercase word (1 = first vowel).
+Legacy form: `word stress=N` where `N` is 0-based. Examples:
+
+```tsv
+мама	1
+кино	2
+поезд	1
+чисто	1
+цапля	1
+```
+
+Unstressed words not present in the lexicon use: explicit `ё`, single-vowel
+words, productive suffix rules (`-ение/-ание/-яние`, `-ировать...`, `-ой`,
+final `-о`) and a suffix stress model trained from the stress lexicon.
+
+### Pronunciation
+
+```tsv
+word<TAB>p1 p2 ...
+```
+
+Each token is one symbol from the raw phone alphabet documented in
+`docs/VOICE_PACK.md` (see `dicts/ru_pronunciation.tsv`). Legacy form:
+`word = p1 p2 ...`. Use this for lexical exceptions that G2P cannot derive.
+
+### Homographs
+
+```tsv
+word<TAB>condition<TAB>N
+```
+
+`N` is 1-based. `condition` is `-` (default), `prev=WORD`, `next=WORD`, or
+`prev=WORD&next=WORD`; adjacent lowercase word tokens are matched skipping
+punctuation. Rules are tried in file order; a matching rule wins over the
+stress dictionary. An external homograph file replaces built-in rules for the
+words it mentions.
+
+### Abbreviations
+
+```tsv
+abbreviation<TAB>spoken expansion
+```
+
+Matching is case-insensitive on word boundaries; longest match wins. Legacy
+form also accepts `abbreviation = expansion`. Example: `т.д.	так далее`.
+
+### Numbers
+
+```tsv
+key<TAB>form1|form2|...
+```
+
+Keys cover cardinals/scales/ordinals/months/time. Context selects a form:
+units use masculine `form1` / feminine `form2`; ordinals use
+`masc|neut|fem|gen|prep|dat|instr|plural nom|plural gen/prep` in order. The
+normalizer expands digits, dates and common units before tokenization; see
+`dicts/ru_numbers.tsv` for the full key table.
+
+Legacy forms: `word stress=N`, `word = p1 p2 ...`, `abbr = expansion`,
+`key = form1|form2`.
+
+## Loading order
+
+1. Built-in dictionary (`g2p::builtin_dictionary`): stress, stress overlay,
+   homographs, abbreviations, numbers, then embedded common-word stress fixes.
+2. `ZARYA_DICT_DIR` (if set at `SynthEngine::open`).
+3. Per-call `dict_path`: a file (kind from name or headers) or directory loaded
+   in sorted filename order; the suffix stress model is rebuilt after loading.
+
+Loading returns an error string with file/line on malformed input, unknown raw
+phone symbols, bad stress ordinals, unknown section names or unreadable paths.
+Errors during synthesis map to `SynthError::Synth` / `ZARYA_TTS_ERR_SYNTH`.

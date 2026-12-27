@@ -1,0 +1,10 @@
+/target/
+/dist/
+/build/
+/.smoke/
+/voices/
+/out/
+*.wav
+__pycache__/
+*.pyc
+/release-assets/

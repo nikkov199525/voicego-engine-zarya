@@ -1,0 +1,3111 @@
+//! Zarya Russian frontend: text normalization, number expansion, stress
+//! assignment and rule-based grapheme-to-phoneme conversion to the 57-symbol
+//! internal raw phone alphabet used by Zarya voice packs.
+//!
+//! The rules are our own formulation of standard Russian orthoepy:
+//!  - palatalization before е, ё, и, ю, я, ь;
+//!  - iotation after vowels, word start, ъ and ь (`j` + vowel);
+//!  - vowel reduction: first-pretonic / word-final а,о -> Ah, other
+//!    unstressed а,о -> HEh; unstressed е,я after soft cons -> i in first
+//!    pretonic position, HEh otherwise; и -> i; ы and и after ж,ш,ц -> Ii;
+//!  - regressive voicing assimilation for obstruents and final devoicing;
+//!  - lexical exceptions (что, конечно, сегодня, -ого/-его, etc.);
+//!  - stress from an embedded dictionary + small rule set (ё, single vowel),
+//!    extensible with a user dictionary file at runtime.
+
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetPhone {
+    pub sym: String,
+    /// True if a word boundary follows this phone (used as selection context).
+    pub words_after: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TargetItem {
+    Phone(TargetPhone),
+    PauseMs(u32),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Segment {
+    pub items: Vec<TargetItem>,
+    /// Trailing pause after this segment (sentence end).
+    pub trailing_pause_ms: u32,
+    /// Sentence-final `?` (rising question intonation).
+    pub question: bool,
+    /// Sentence-final `!` (emphatic exclamation contour).
+    pub exclaim: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DictEntry {
+    pub stress: Option<usize>,
+    pub phones: Option<Vec<String>>,
+}
+
+/// A context-sensitive stress rule for a homograph word. `prev`/`next` are
+/// lowercase adjacent word tokens; `None` means "any" (the `-` default rule).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HomographRule {
+    pub word: String,
+    pub prev: Option<String>,
+    pub next: Option<String>,
+    pub stress: usize, // 0-based vowel ordinal
+}
+
+/// Counts of loaded lexical entries (useful for diagnostics/tests).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DictionaryStats {
+    pub words: usize,
+    pub stress: usize,
+    pub pronunciations: usize,
+    pub homographs: usize,
+    pub abbreviations: usize,
+    pub numbers: usize,
+}
+
+/// Internal raw phone alphabet for Zarya voice packs.
+pub const RAW_PHONE_ALPHABET: &str = "JYIHaAyiuU^$@oOeEPpBbTtDdKkGgFfVvXxCcswzWSqQZhNnRrMmLlj?#";
+
+fn is_known_phone(token: &str) -> bool {
+    token.chars().count() == 1
+        && token
+            .chars()
+            .next()
+            .map_or(false, |c| RAW_PHONE_ALPHABET.contains(c))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Dictionary {
+    words: HashMap<String, DictEntry>,
+    homographs: HashMap<String, Vec<HomographRule>>,
+    abbreviations: HashMap<String, String>,
+    numbers: HashMap<String, Vec<String>>,
+    /// Suffix -> counts of stress distance from word end (1..=5 vowels).
+    suffix_stress: HashMap<String, [u32; 6]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DictKind {
+    Stress,
+    Pronunciation,
+    Homograph,
+    Abbreviation,
+    Number,
+    Auto,
+}
+
+fn dict_kind_from_name(name: &str) -> DictKind {
+    let n = name.to_ascii_lowercase();
+    if n.contains("stress") {
+        DictKind::Stress
+    } else if n.contains("pron") {
+        DictKind::Pronunciation
+    } else if n.contains("homograph") {
+        DictKind::Homograph
+    } else if n.contains("abbrev") {
+        DictKind::Abbreviation
+    } else if n.contains("number") {
+        DictKind::Number
+    } else {
+        DictKind::Auto
+    }
+}
+
+fn dict_kind_priority(kind: DictKind) -> u8 {
+    match kind {
+        DictKind::Stress => 0,
+        DictKind::Pronunciation => 1,
+        DictKind::Homograph => 2,
+        DictKind::Abbreviation => 3,
+        DictKind::Number => 4,
+        DictKind::Auto => 5,
+    }
+}
+
+fn parse_homograph_condition(cond: &str) -> Result<(Option<String>, Option<String>), String> {
+    let c = cond.trim().to_lowercase();
+    if c == "-" || c.is_empty() {
+        return Ok((None, None));
+    }
+    let mut prev = None;
+    let mut next = None;
+    for part in c.split('&') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("prev=") {
+            if v.is_empty() {
+                return Err("empty prev= word".to_string());
+            }
+            prev = Some(v.to_string());
+        } else if let Some(v) = part.strip_prefix("next=") {
+            if v.is_empty() {
+                return Err("empty next= word".to_string());
+            }
+            next = Some(v.to_string());
+        } else {
+            return Err(format!(
+                "bad homograph condition `{cond}` (expected -, prev=X, next=X or prev=X&next=Y)"
+            ));
+        }
+    }
+    if prev.is_none() && next.is_none() {
+        return Err(format!("bad homograph condition `{cond}`"));
+    }
+    Ok((prev, next))
+}
+
+impl Dictionary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_stress(&mut self, word: &str, stress: usize) {
+        let word = word.trim().to_lowercase();
+        if word.is_empty() {
+            return;
+        }
+        self.words.entry(word).or_default().stress = Some(stress);
+    }
+
+    pub fn insert_phones(&mut self, word: &str, phones: &[&str]) {
+        let word = word.trim().to_lowercase();
+        if word.is_empty() {
+            return;
+        }
+        let e = self.words.entry(word).or_default();
+        e.phones = Some(phones.iter().map(|s| (*s).to_string()).collect());
+    }
+
+    pub fn insert_homograph_rule(
+        &mut self,
+        word: &str,
+        condition: &str,
+        stress: usize,
+    ) -> Result<(), String> {
+        let word = word.trim().to_lowercase();
+        if word.is_empty() {
+            return Err("empty homograph word".to_string());
+        }
+        let (prev, next) = parse_homograph_condition(condition)?;
+        self.homographs
+            .entry(word.clone())
+            .or_default()
+            .push(HomographRule {
+                word,
+                prev,
+                next,
+                stress,
+            });
+        Ok(())
+    }
+
+    pub fn insert_abbreviation(&mut self, abbr: &str, expansion: &str) {
+        let key = abbr.trim().to_lowercase();
+        let val = expansion.trim().to_lowercase();
+        if !key.is_empty() && !val.is_empty() {
+            self.abbreviations.insert(key, val);
+        }
+    }
+
+    pub fn insert_number_forms(&mut self, key: &str, forms: &[String]) {
+        let key = key.trim().to_lowercase();
+        let clean: Vec<String> = forms
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !key.is_empty() && !clean.is_empty() {
+            self.numbers.insert(key, clean);
+        }
+    }
+
+    pub fn stats(&self) -> DictionaryStats {
+        DictionaryStats {
+            words: self.words.len(),
+            stress: self.words.values().filter(|e| e.stress.is_some()).count(),
+            pronunciations: self.words.values().filter(|e| e.phones.is_some()).count(),
+            homographs: self.homographs.values().map(|v| v.len()).sum(),
+            abbreviations: self.abbreviations.len(),
+            numbers: self.numbers.len(),
+        }
+    }
+
+    fn infer_line_kind(line: &str) -> Result<DictKind, String> {
+        if line.contains('\t') {
+            let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+            match cols.len() {
+                2 => {
+                    if cols[1].parse::<usize>().is_ok() {
+                        Ok(DictKind::Stress)
+                    } else if cols[1].contains('|') {
+                        Ok(DictKind::Number)
+                    } else {
+                        let toks: Vec<&str> = cols[1].split_whitespace().collect();
+                        if !toks.is_empty() && toks.iter().all(|t| is_known_phone(t)) {
+                            Ok(DictKind::Pronunciation)
+                        } else {
+                            Ok(DictKind::Abbreviation)
+                        }
+                    }
+                }
+                3 => Ok(DictKind::Homograph),
+                _ => Err("expected 2 or 3 tab-separated fields".to_string()),
+            }
+        } else {
+            let mut it = line.splitn(2, char::is_whitespace);
+            let _word = it.next().unwrap_or("");
+            let rest = it.next().unwrap_or("").trim();
+            if rest.starts_with("stress=") {
+                Ok(DictKind::Stress)
+            } else if rest.starts_with('=') {
+                let toks: Vec<&str> = rest[1..].split_whitespace().collect();
+                if !toks.is_empty() && toks.iter().all(|t| is_known_phone(t)) {
+                    Ok(DictKind::Pronunciation)
+                } else {
+                    Ok(DictKind::Abbreviation)
+                }
+            } else {
+                Err("expected tab-separated TSV or `word stress=N` / `word = phones`".to_string())
+            }
+        }
+    }
+
+    fn parse_stress_line(&mut self, line: &str, source: &str, ln: usize) -> Result<(), String> {
+        if line.contains('\t') {
+            let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+            if cols.len() < 2 || cols[0].is_empty() {
+                return Err(format!("{source}:{ln}: expected `word<TAB>N` (N 1-based)"));
+            }
+            let n: usize = cols[1]
+                .parse()
+                .map_err(|_| format!("{source}:{ln}: bad 1-based stress value `{}`", cols[1]))?;
+            if n == 0 {
+                return Err(format!("{source}:{ln}: stress ordinal must be >= 1"));
+            }
+            self.insert_stress(cols[0], n - 1);
+        } else {
+            let mut it = line.splitn(2, char::is_whitespace);
+            let word = it.next().unwrap_or("");
+            let rest = it.next().unwrap_or("").trim();
+            let Some(v) = rest.strip_prefix("stress=") else {
+                return Err(format!(
+                    "{source}:{ln}: expected `word<TAB>N` or `word stress=N`"
+                ));
+            };
+            let s: usize = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("{source}:{ln}: bad stress value `{v}`"))?;
+            self.insert_stress(word, s);
+        }
+        Ok(())
+    }
+
+    fn parse_pronunciation_line(
+        &mut self,
+        line: &str,
+        source: &str,
+        ln: usize,
+    ) -> Result<(), String> {
+        let (word, seq) = if line.contains('\t') {
+            let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+            if cols.len() < 2 || cols[0].is_empty() {
+                return Err(format!("{source}:{ln}: expected `word<TAB>p1 p2 ...`"));
+            }
+            (cols[0], cols[1])
+        } else {
+            let mut it = line.splitn(2, char::is_whitespace);
+            let word = it.next().unwrap_or("");
+            let rest = it.next().unwrap_or("").trim();
+            let Some(v) = rest.strip_prefix('=') else {
+                return Err(format!(
+                    "{source}:{ln}: expected `word<TAB>p1 p2 ...` or `word = p1 p2 ...`"
+                ));
+            };
+            (word, v.trim())
+        };
+        let tokens: Vec<&str> = seq.split_whitespace().collect();
+        if word.is_empty() || tokens.is_empty() {
+            return Err(format!("{source}:{ln}: empty pronunciation entry"));
+        }
+        if let Some(bad) = tokens.iter().find(|t| !is_known_phone(t)) {
+            return Err(format!(
+                "{source}:{ln}: unknown raw phone symbol `{bad}` (see docs/VOICE_PACK.md for the 57-symbol alphabet)"
+            ));
+        }
+        self.insert_phones(word, &tokens);
+        Ok(())
+    }
+
+    fn parse_homograph_line(
+        &mut self,
+        line: &str,
+        source: &str,
+        ln: usize,
+        seen_words: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() != 3 || cols[0].is_empty() {
+            return Err(format!(
+                "{source}:{ln}: expected `word<TAB>condition<TAB>N`"
+            ));
+        }
+        let word = cols[0].to_lowercase();
+        let (prev, next) =
+            parse_homograph_condition(cols[1]).map_err(|e| format!("{source}:{ln}: {e}"))?;
+        let n: usize = cols[2]
+            .parse()
+            .map_err(|_| format!("{source}:{ln}: bad 1-based stress value `{}`", cols[2]))?;
+        if n == 0 {
+            return Err(format!("{source}:{ln}: stress ordinal must be >= 1"));
+        }
+        if seen_words.insert(word.clone()) {
+            // An external homograph file replaces built-in rules for words it
+            // mentions (while keeping rules for other words).
+            self.homographs.remove(&word);
+        }
+        self.homographs
+            .entry(word.clone())
+            .or_default()
+            .push(HomographRule {
+                word,
+                prev,
+                next,
+                stress: n - 1,
+            });
+        Ok(())
+    }
+
+    fn parse_abbreviation_line(
+        &mut self,
+        line: &str,
+        source: &str,
+        ln: usize,
+    ) -> Result<(), String> {
+        let (abbr, expansion) = if line.contains('\t') {
+            let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+            if cols.len() < 2 || cols[0].is_empty() || cols[1].is_empty() {
+                return Err(format!(
+                    "{source}:{ln}: expected `abbreviation<TAB>expansion`"
+                ));
+            }
+            (cols[0], cols[1])
+        } else {
+            let Some((a, b)) = line.split_once('=') else {
+                return Err(format!(
+                    "{source}:{ln}: expected `abbreviation<TAB>expansion`"
+                ));
+            };
+            (a.trim(), b.trim())
+        };
+        if abbr.is_empty() || expansion.is_empty() {
+            return Err(format!("{source}:{ln}: empty abbreviation entry"));
+        }
+        self.insert_abbreviation(abbr, expansion);
+        Ok(())
+    }
+
+    fn parse_number_line(&mut self, line: &str, source: &str, ln: usize) -> Result<(), String> {
+        let (key, forms) = if line.contains('\t') {
+            let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+            if cols.len() < 2 || cols[0].is_empty() || cols[1].is_empty() {
+                return Err(format!("{source}:{ln}: expected `key<TAB>form1|form2|...`"));
+            }
+            (cols[0], cols[1])
+        } else {
+            let Some((a, b)) = line.split_once('=') else {
+                return Err(format!("{source}:{ln}: expected `key<TAB>form1|form2|...`"));
+            };
+            (a.trim(), b.trim())
+        };
+        let list: Vec<String> = forms
+            .split('|')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if key.is_empty() || list.is_empty() {
+            return Err(format!("{source}:{ln}: empty number entry"));
+        }
+        self.insert_number_forms(key, &list);
+        Ok(())
+    }
+
+    fn load_typed_text(
+        &mut self,
+        initial: DictKind,
+        text: &str,
+        source: &str,
+    ) -> Result<usize, String> {
+        let mut kind = initial;
+        let mut count = 0usize;
+        let mut seen_homographs: HashSet<String> = HashSet::new();
+        for (idx, raw) in text.lines().enumerate() {
+            let ln = idx + 1;
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                let section = line[1..line.len() - 1].trim().to_lowercase();
+                kind = match section.as_str() {
+                    "stress" | "stress.tsv" => DictKind::Stress,
+                    "pronunciation" | "pron" | "phones" => DictKind::Pronunciation,
+                    "homographs" | "homograph" => DictKind::Homograph,
+                    "abbreviations" | "abbreviation" | "abbrev" => DictKind::Abbreviation,
+                    "numbers" | "number" => DictKind::Number,
+                    other => return Err(format!("{source}:{ln}: unknown section `[{other}]`")),
+                };
+                continue;
+            }
+            let line_kind = if kind == DictKind::Auto {
+                Self::infer_line_kind(line).map_err(|e| format!("{source}:{ln}: {e}"))?
+            } else {
+                kind
+            };
+            match line_kind {
+                DictKind::Stress => self.parse_stress_line(line, source, ln)?,
+                DictKind::Pronunciation => self.parse_pronunciation_line(line, source, ln)?,
+                DictKind::Homograph => {
+                    self.parse_homograph_line(line, source, ln, &mut seen_homographs)?
+                }
+                DictKind::Abbreviation => self.parse_abbreviation_line(line, source, ln)?,
+                DictKind::Number => self.parse_number_line(line, source, ln)?,
+                DictKind::Auto => unreachable!(),
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Load a user dictionary from memory. Supports both the legacy line format
+    /// (`word stress=N` with 0-based N; `word = p1 p2 ...`) and the TSV formats
+    /// documented in README.md, optionally with `[stress]`, `[pronunciation]`,
+    /// `[homographs]`, `[abbreviations]`, `[numbers]` section headers.
+    /// Rebuild the suffix stress model from the current stress lexicon.
+    pub fn rebuild_stress_model(&mut self) {
+        self.suffix_stress.clear();
+        for (w, e) in &self.words {
+            let Some(st) = e.stress else {
+                continue;
+            };
+            let nv = w.chars().filter(|&c| is_vowel_char(c)).count();
+            if nv == 0 || st >= nv {
+                continue;
+            }
+            let from_end = nv - st; // 1 = last vowel stressed
+            if from_end > 5 {
+                continue;
+            }
+            let chars: Vec<char> = w.chars().collect();
+            for len in 1..=5.min(chars.len()) {
+                let suf: String = chars[chars.len() - len..].iter().collect();
+                let ent = self.suffix_stress.entry(suf).or_insert([0; 6]);
+                ent[from_end] += 1;
+            }
+        }
+    }
+
+    pub fn load_str(&mut self, text: &str) -> Result<usize, String> {
+        self.load_typed_text(DictKind::Auto, text, "<dictionary>")
+    }
+
+    /// Load a dictionary file or a directory of overlay files (`ru_stress.tsv`,
+    /// `ru_pronunciation.tsv`, `ru_homographs.tsv`, `ru_abbreviations.tsv`,
+    /// `ru_numbers.tsv`). Missing files are skipped; entries overlay the
+    /// current dictionary by key (homograph rules replace per word).
+    pub fn load_file(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        if path.is_dir() {
+            return self.load_dir(path);
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let kind = dict_kind_from_name(name);
+        let source = path.display().to_string();
+        let n = self.load_typed_text(kind, &text, &source)?;
+        self.rebuild_stress_model();
+        Ok(n)
+    }
+
+    pub fn load_dir(&mut self, dir: &std::path::Path) -> Result<usize, String> {
+        let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut files: Vec<(u8, String, std::path::PathBuf)> = Vec::new();
+        for entry in rd.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(ext.as_str(), "tsv" | "txt" | "dict") {
+                continue;
+            }
+            let kind = dict_kind_from_name(name);
+            if kind == DictKind::Auto && !name.starts_with("ru_") && !name.contains("dict") {
+                // Unknown .tsv/.txt overlay file: still parse in auto mode.
+            }
+            files.push((dict_kind_priority(kind), name.to_lowercase(), path));
+        }
+        files.sort();
+        let mut total = 0usize;
+        for (_, _, path) in files {
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let kind = dict_kind_from_name(name);
+            let source = path.display().to_string();
+            total += self.load_typed_text(kind, &text, &source)?;
+        }
+        self.rebuild_stress_model();
+        Ok(total)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phoneme matching classes
+// ---------------------------------------------------------------------------
+
+pub const NO_CLASS: u8 = 255;
+
+/// Map a phoneme symbol to a coarse matching class used for unit lookup.
+pub fn symbol_class(sym: &str) -> u8 {
+    match sym {
+        "p" => 0,
+        "b" => 1,
+        "t" => 2,
+        "d" => 3,
+        "k" => 4,
+        "g" => 5,
+        "f" => 6,
+        "v" => 7,
+        "s" => 8,
+        "z" => 9,
+        "m" => 10,
+        "n" => 11,
+        "r" => 12,
+        "x" => 13,
+        "Lh" => 14,
+        "GL" => 15,
+        "GN" => 16,
+        "jt" => 17,
+        "jd" => 18,
+        "jk" => 19,
+        "jg" => 20,
+        "jp" => 21,
+        "jb" => 22,
+        "jf" => 23,
+        "jv" => 24,
+        "js" => 25,
+        "jz" => 26,
+        "jm" => 27,
+        "jr" => 28,
+        "jx" => 29,
+        "Zg" => 30,
+        "$" => 31,
+        "Ts" => 32,
+        "jT$" => 33,
+        "j$" => 34,
+        "j" => 35,
+        // Stressed vowels
+        "`a" => 40,
+        "`o" => 41,
+        "`e" => 42,
+        "`E" => 43,
+        "`i" => 44,
+        "`Ii" => 45,
+        "`u" => 46,
+        // Unstressed vowels
+        "Ah" | "HEh" | "o" => 50,
+        "i" | "I" => 51,
+        "Ii" => 52,
+        "u" => 53,
+        "E" => 54,
+        _ => NO_CLASS,
+    }
+}
+
+/// Stress/quality compatibility cost between a target symbol and a corpus
+/// symbol. Returns None when substitution is phonologically disallowed.
+pub fn symbol_match_cost(target: &str, corpus: &str) -> Option<f32> {
+    if target == corpus {
+        return Some(0.0);
+    }
+    let ct = symbol_class(target);
+    let cc = symbol_class(corpus);
+    if ct == NO_CLASS || cc == NO_CLASS {
+        return None;
+    }
+    // Consonants must match their class exactly (softness is distinctive).
+    if ct < 40 || cc < 40 {
+        if ct == cc {
+            return Some(0.0);
+        }
+        return None;
+    }
+    let tv = vowel_base(target)?;
+    let cv = vowel_base(corpus)?;
+    let ts = target.starts_with('`');
+    let cs = corpus.starts_with('`');
+    // Reduced a/o variants are interchangeable.
+    if tv == 'r' && cv == 'r' {
+        return Some(if ts == cs { 0.12 } else { 0.3 });
+    }
+    if tv == cv {
+        if ts == cs {
+            return Some(0.25);
+        }
+        return Some(1.6); // stress mismatch, same vowel quality
+    }
+    // ы and и are sometimes close in reduction; allow with penalty.
+    if (tv == 'y' && cv == 'i') || (tv == 'i' && cv == 'y') {
+        return Some(1.9);
+    }
+    None
+}
+
+fn vowel_base(sym: &str) -> Option<char> {
+    let s = sym.strip_prefix('`').unwrap_or(sym);
+    Some(match s {
+        "a" => 'a',
+        "o" => 'o',
+        "e" | "E" => 'e',
+        "i" | "I" => 'i',
+        "Ii" => 'y',
+        "u" => 'u',
+        "Ah" | "HEh" => 'r',
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Built-in dictionary
+// ---------------------------------------------------------------------------
+
+pub fn builtin_dictionary() -> Dictionary {
+    let mut d = Dictionary::new();
+    // Built-in Russian lexicon (TSV formats documented in README.md).
+    // External dictionaries overlay these entries at load time.
+    d.load_typed_text(
+        DictKind::Stress,
+        include_str!("../dicts/ru_stress.tsv"),
+        "builtin:ru_stress.tsv",
+    )
+    .expect("builtin stress dictionary");
+    d.load_typed_text(
+        DictKind::Stress,
+        include_str!("../dicts/ru_stress_overlay.tsv"),
+        "builtin:ru_stress_overlay.tsv",
+    )
+    .expect("builtin stress overlay");
+    d.load_typed_text(
+        DictKind::Homograph,
+        include_str!("../dicts/ru_homographs.tsv"),
+        "builtin:ru_homographs.tsv",
+    )
+    .expect("builtin homograph dictionary");
+    d.load_typed_text(
+        DictKind::Abbreviation,
+        include_str!("../dicts/ru_abbreviations.tsv"),
+        "builtin:ru_abbreviations.tsv",
+    )
+    .expect("builtin abbreviation dictionary");
+    d.load_typed_text(
+        DictKind::Number,
+        include_str!("../dicts/ru_numbers.tsv"),
+        "builtin:ru_numbers.tsv",
+    )
+    .expect("builtin number dictionary");
+    let stress: &[(&str, usize)] = &[
+        // Reference phrases and common words (stress = 0-based vowel ordinal).
+        ("привет", 1),
+        ("это", 0),
+        ("проверка", 1),
+        ("русского", 0),
+        ("голоса", 0),
+        ("ольга", 0),
+        ("один", 1),
+        ("два", 0),
+        ("три", 0),
+        ("меня", 1),
+        ("кошки", 0),
+        ("кошка", 0),
+        ("собака", 1),
+        ("собаки", 1),
+        ("сегодня", 1),
+        ("большое", 1),
+        ("скорой", 0),
+        ("гулять", 1),
+        ("встречи", 0),
+        ("весь", 0),
+        ("день", 0),
+        ("будет", 0),
+        ("солнечно", 0),
+        ("концерт", 1),
+        ("состоится", 2),
+        ("марта", 0),
+        ("года", 0),
+        ("году", 1),
+        ("год", 0),
+        ("дмитрий", 0),
+        ("проверка", 1),
+        // Gilded phrase vocabulary.
+        ("пошли", 1),
+        ("пойдём", 1),
+        ("понимаете", 2),
+        ("понимаешь", 2),
+        ("понимаю", 2),
+        ("понимает", 2),
+        ("понимать", 2),
+        ("повторить", 2),
+        ("повтори", 2),
+        ("повторите", 2),
+        ("говорите", 2),
+        ("говорю", 2),
+        ("говорит", 2),
+        ("говорят", 2),
+        ("хорошо", 2),
+        ("хороший", 2),
+        ("хорошего", 2),
+        ("пожалуйста", 1),
+        ("спасибо", 1),
+        ("извините", 2),
+        ("извини", 2),
+        ("извинений", 2),
+        ("здравствуйте", 0),
+        ("свидания", 1),
+        ("пока", 1),
+        ("дела", 1),
+        ("как", 0),
+        ("что", 0),
+        ("чтобы", 0),
+        ("сколько", 0),
+        ("тебе", 1),
+        ("лет", 0),
+        ("ещё", 1),
+        ("раз", 0),
+        ("сейчас", 1),
+        ("зарегистрированный", 3),
+        ("зарегистрированы", 3),
+        ("пользователь", 0),
+        ("правильно", 0),
+        ("говорю", 2),
+        ("поняла", 2),
+        ("понял", 1),
+        ("большая", 1),
+        ("честь", 0),
+        ("добрый", 0),
+        ("уважаемый", 2),
+        ("господин", 2),
+        ("прошу", 1),
+        ("прости", 1),
+        ("простите", 2),
+        ("красотка", 1),
+        ("любимый", 1),
+        ("любимая", 1),
+        ("горячий", 1),
+        ("всем", 0),
+        ("делаешь", 0),
+        ("значит", 0),
+        ("тобой", 1),
+        ("происходит", 2),
+        ("сказать", 1),
+        ("сказал", 1),
+        ("сказали", 1),
+        ("хочешь", 0),
+        ("этим", 0),
+        ("вами", 0),
+        ("конечно", 1),
+        ("ничего", 2),
+        ("нет", 0),
+        ("да", 0),
+        ("не", 0),
+        ("вы", 0),
+        ("ты", 0),
+        ("я", 0),
+        ("она", 1),
+        ("он", 0),
+        ("оно", 1),
+        ("мы", 0),
+        ("они", 1),
+        ("мама", 0),
+        ("папа", 0),
+        ("приветствую", 1),
+        ("до", 0),
+        ("свидания", 1),
+        ("извиниться", 2),
+        ("пожалуй", 1),
+        ("можно", 0),
+        ("нужно", 0),
+        ("надо", 0),
+        ("трудно", 0),
+        ("легко", 1),
+        ("очень", 0),
+        ("время", 0),
+        ("времени", 0),
+        ("час", 0),
+        ("минута", 1),
+        ("минуты", 1),
+        ("секунда", 1),
+        ("утро", 0),
+        ("вечер", 0),
+        ("ночь", 0),
+        ("доброе", 0),
+        ("пожаловать", 1),
+        ("рад", 0),
+        ("рада", 0),
+        ("готов", 1),
+        ("готова", 1),
+        ("готовы", 1),
+        ("слушаю", 0),
+        ("слушайте", 0),
+        ("внимание", 1),
+        ("пожалуйста", 1),
+        ("скажите", 1),
+        ("подскажите", 2),
+        ("помогите", 2),
+        ("помочь", 1),
+        ("помощь", 0),
+        ("знаю", 0),
+        ("думаю", 0),
+        ("вижу", 0),
+        ("слышу", 0),
+        ("хочу", 1),
+        ("можете", 0),
+        ("можешь", 0),
+        ("будьте", 0),
+        ("добры", 1),
+        ("сегодня", 1),
+        ("большое", 1),
+        ("скорой", 0),
+        ("гулять", 1),
+        ("встречи", 0),
+        ("завтра", 0),
+        ("вчера", 1),
+        ("сейчас", 1),
+        ("потом", 1),
+        ("здесь", 0),
+        ("там", 0),
+        ("тут", 0),
+        ("где", 0),
+        ("куда", 1),
+        ("откуда", 1),
+        ("почему", 2),
+        ("потому", 2),
+        ("когда", 1),
+        ("который", 1),
+        ("которая", 1),
+        ("которые", 1),
+        ("русский", 0),
+        ("русская", 0),
+        ("голос", 0),
+        ("голосом", 0),
+        ("говорит", 2),
+        ("звучит", 1),
+        ("число", 1),
+        ("числа", 1),
+        ("номер", 0),
+        ("проверьте", 1),
+        ("работает", 1),
+        ("работать", 1),
+        ("работа", 1),
+        ("система", 1),
+        ("программа", 1),
+        ("компьютер", 1),
+        ("телефон", 2),
+        ("сообщение", 2),
+        ("новость", 0),
+        ("новости", 0),
+        ("погода", 1),
+        // Numbers.
+        ("ноль", 0),
+        ("четыре", 1),
+        ("пять", 0),
+        ("шесть", 0),
+        ("семь", 0),
+        ("восемь", 0),
+        ("девять", 0),
+        ("десять", 0),
+        ("одиннадцать", 1),
+        ("двенадцать", 1),
+        ("тринадцать", 1),
+        ("четырнадцать", 1),
+        ("пятнадцать", 1),
+        ("шестнадцать", 1),
+        ("семнадцать", 1),
+        ("восемнадцать", 2),
+        ("девятнадцать", 2),
+        ("двадцать", 0),
+        ("тридцать", 0),
+        ("сорок", 0),
+        ("пятьдесят", 2),
+        ("шестьдесят", 2),
+        ("семьдесят", 0),
+        ("восемьдесят", 0),
+        ("девяносто", 2),
+        ("сто", 0),
+        ("двести", 0),
+        ("триста", 0),
+        ("четыреста", 1),
+        ("пятьсот", 1),
+        ("шестьсот", 1),
+        ("семьсот", 1),
+        ("восемьсот", 2),
+        ("девятьсот", 2),
+        ("тысяча", 0),
+        ("тысячи", 0),
+        ("тысяч", 0),
+        ("миллион", 2),
+        ("миллиона", 2),
+        ("миллионов", 2),
+        ("миллиард", 2),
+        ("первый", 0),
+        ("первого", 0),
+        ("второй", 1),
+        ("второго", 1),
+        ("третий", 0),
+        ("третьего", 0),
+        ("четвёртый", 1),
+        ("четвёртого", 1),
+        ("пятый", 0),
+        ("пятого", 0),
+        ("шестой", 1),
+        ("шестого", 1),
+        ("седьмой", 1),
+        ("седьмого", 1),
+        ("восьмой", 1),
+        ("восьмого", 1),
+        ("девятый", 1),
+        ("девятого", 1),
+        ("десятый", 1),
+        ("десятого", 1),
+        ("одиннадцатый", 1),
+        ("двенадцатый", 1),
+        ("тринадцатый", 1),
+        ("четырнадцатый", 1),
+        ("пятнадцатый", 1),
+        ("шестнадцатый", 1),
+        ("семнадцатый", 1),
+        ("восемнадцатый", 2),
+        ("девятнадцатый", 2),
+        ("двадцатый", 0),
+        ("тридцатый", 0),
+        ("сороковой", 3),
+        ("пятидесятый", 3),
+        ("шестидесятый", 3),
+        ("семидесятый", 3),
+        ("восьмидесятый", 3),
+        ("девяностый", 2),
+        ("сотый", 0),
+        ("двухсотый", 1),
+        ("трёхсотый", 1),
+        ("четырёхсотый", 2),
+        ("пятисотый", 2),
+        ("тысячный", 0),
+        ("января", 2),
+        ("февраля", 2),
+        ("марта", 0),
+        ("апреля", 1),
+        ("мая", 0),
+        ("июня", 1),
+        ("июля", 1),
+        ("августа", 0),
+        ("сентября", 2),
+        ("октября", 2),
+        ("ноября", 2),
+        ("декабря", 2),
+    ];
+    for (w, s) in stress {
+        d.insert_stress(w, *s);
+    }
+    let gen_stress: &[(&str, usize)] = &[
+        ("одна", 1),
+        ("одной", 1),
+        ("одного", 1),
+        ("одному", 1),
+        ("одним", 1),
+        ("одну", 1),
+        ("одни", 1),
+        ("двух", 0),
+        ("двум", 0),
+        ("двумя", 0),
+        ("трёх", 0),
+        ("трём", 0),
+        ("тремя", 0),
+        ("четырёх", 1),
+        ("пяти", 1),
+        ("шести", 1),
+        ("семи", 1),
+        ("восьми", 1),
+        ("девяти", 1),
+        ("десяти", 1),
+        ("первого", 0),
+        ("второго", 1),
+        ("третьего", 0),
+        ("четвёртого", 1),
+        ("пятого", 0),
+        ("шестого", 1),
+        ("седьмого", 1),
+        ("восьмого", 1),
+        ("девятого", 1),
+        ("десятого", 1),
+        ("одиннадцатого", 1),
+        ("двенадцатого", 1),
+        ("тринадцатого", 1),
+        ("четырнадцатого", 1),
+        ("пятнадцатого", 1),
+        ("шестнадцатого", 1),
+        ("семнадцатого", 1),
+        ("восемнадцатого", 2),
+        ("девятнадцатого", 2),
+        ("двадцатого", 0),
+        ("тридцатого", 0),
+        ("сорокового", 3),
+        ("пятидесятого", 3),
+        ("шестидесятого", 3),
+        ("семидесятого", 3),
+        ("восьмидесятого", 3),
+        ("девяностого", 2),
+        ("сотого", 0),
+        ("двухсотого", 1),
+        ("трёхсотого", 1),
+        ("четырёхсотого", 2),
+        ("пятисотого", 2),
+        ("тысячного", 0),
+    ];
+    for (w, s) in gen_stress {
+        d.insert_stress(w, *s);
+    }
+    // Explicit pronunciation overrides for lexical exceptions.
+    d.insert_stress("ничего", 2);
+    d.insert_stress("его", 1);
+    d.insert_stress("него", 1);
+    d.insert_stress("чего", 1);
+    d.insert_stress("кого", 1);
+    d.insert_stress("столица", 1);
+    d.insert_stress("столицы", 1);
+    d.insert_stress("столице", 1);
+    d.rebuild_stress_model();
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Tokenization and number expansion
+// ---------------------------------------------------------------------------
+
+fn is_cyrillic_letter(c: char) -> bool {
+    matches!(c, 'а'..='я' | 'ё')
+}
+
+fn normalize_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let lc = c.to_lowercase().next().unwrap_or(c);
+        // Normalize Latin lookalike? Keep only Cyrillic/digits/punct/space.
+        out.push(lc);
+    }
+    out.replace('ё', "ё")
+}
+
+fn is_month(w: &str) -> bool {
+    matches!(
+        w,
+        "января"
+            | "февраля"
+            | "марта"
+            | "апреля"
+            | "мая"
+            | "июня"
+            | "июля"
+            | "августа"
+            | "сентября"
+            | "октября"
+            | "ноября"
+            | "декабря"
+    )
+}
+
+fn ends_feminine_noun(next: Option<&str>, value: u64) -> bool {
+    let Some(w) = next else {
+        return false;
+    };
+    let ws: String = w
+        .chars()
+        .filter(|c| is_cyrillic_letter(*c))
+        .collect::<String>();
+    let tail1 = value % 100 != 11 && value % 10 == 1;
+    let tail2 = value % 100 != 12 && value % 10 == 2;
+    if tail1 {
+        // Nominative singular after 1/21/...: feminine nouns end in -а/-я.
+        ws.ends_with('а') || ws.ends_with('я')
+    } else if tail2 {
+        // Genitive singular after 2/22/...: feminine nouns end in -ы/-и,
+        // masculine/neuter nouns end in -а/-я (два часа, два окна).
+        ws.ends_with('ы') || ws.ends_with('и')
+    } else {
+        false
+    }
+}
+
+fn number_form(dict: &Dictionary, key: &str, idx: usize, fallback: &str) -> String {
+    if let Some(forms) = dict.numbers.get(key) {
+        if let Some(form) = forms.get(idx).or_else(|| forms.first()) {
+            if !form.is_empty() {
+                return form.clone();
+            }
+        }
+    }
+    fallback.to_string()
+}
+
+fn plural_form_index(k: u64) -> usize {
+    let tail = k % 100;
+    if (11..=14).contains(&tail) {
+        2
+    } else {
+        match k % 10 {
+            1 => 0,
+            2..=4 => 1,
+            _ => 2,
+        }
+    }
+}
+
+fn scale_word(dict: &Dictionary, key: &str, k: u64, one: &str, few: &str, many: &str) -> String {
+    let idx = plural_form_index(k);
+    let fallback = match idx {
+        0 => one,
+        1 => few,
+        _ => many,
+    };
+    number_form(dict, key, idx, fallback)
+}
+
+fn units_word(dict: &Dictionary, n: u32, feminine: bool) -> String {
+    let fallback = match n {
+        0 => "ноль",
+        1 => {
+            if feminine {
+                "одна"
+            } else {
+                "один"
+            }
+        }
+        2 => {
+            if feminine {
+                "две"
+            } else {
+                "два"
+            }
+        }
+        3 => "три",
+        4 => "четыре",
+        5 => "пять",
+        6 => "шесть",
+        7 => "семь",
+        8 => "восемь",
+        9 => "девять",
+        10 => "десять",
+        11 => "одиннадцать",
+        12 => "двенадцать",
+        13 => "тринадцать",
+        14 => "четырнадцать",
+        15 => "пятнадцать",
+        16 => "шестнадцать",
+        17 => "семнадцать",
+        18 => "восемнадцать",
+        19 => "девятнадцать",
+        _ => "",
+    };
+    let idx = if (n == 1 || n == 2) && feminine { 1 } else { 0 };
+    number_form(dict, &n.to_string(), idx, fallback)
+}
+
+fn tens_word(dict: &Dictionary, n: u32) -> String {
+    let fallback = match n {
+        2 => "двадцать",
+        3 => "тридцать",
+        4 => "сорок",
+        5 => "пятьдесят",
+        6 => "шестьдесят",
+        7 => "семьдесят",
+        8 => "восемьдесят",
+        9 => "девяносто",
+        _ => "",
+    };
+    number_form(dict, &(n * 10).to_string(), 0, fallback)
+}
+
+fn hundreds_word(dict: &Dictionary, n: u32) -> String {
+    let fallback = match n {
+        1 => "сто",
+        2 => "двести",
+        3 => "триста",
+        4 => "четыреста",
+        5 => "пятьсот",
+        6 => "шестьсот",
+        7 => "семьсот",
+        8 => "восемьсот",
+        9 => "девятьсот",
+        _ => "",
+    };
+    number_form(dict, &(n * 100).to_string(), 0, fallback)
+}
+
+fn cardinal_triplet(dict: &Dictionary, n: u32, feminine: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    let h = n / 100;
+    let r = n % 100;
+    if h > 0 {
+        v.push(hundreds_word(dict, h));
+    }
+    if r >= 20 {
+        v.push(tens_word(dict, r / 10));
+        let u = r % 10;
+        if u > 0 {
+            v.push(units_word(dict, u, feminine));
+        }
+    } else if r > 0 {
+        v.push(units_word(dict, r, feminine));
+    }
+    v
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrdinalForm {
+    MascNom = 0,
+    NeutNom = 1,
+    FemNom = 2,
+    Gen = 3,
+    Prep = 4,
+    Dat = 5,
+    Instr = 6,
+    PlNom = 7,
+    PlGen = 8,
+}
+
+impl OrdinalForm {
+    fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+const THOUSAND_FORMS: [&str; 9] = [
+    "тысячный",
+    "тысячное",
+    "тысячная",
+    "тысячного",
+    "тысячном",
+    "тысячному",
+    "тысячным",
+    "тысячные",
+    "тысячных",
+];
+
+fn ordinal_small_fallback(n: u32) -> &'static str {
+    match n {
+        0 => "нулевого",
+        1 => "первого",
+        2 => "второго",
+        3 => "третьего",
+        4 => "четвёртого",
+        5 => "пятого",
+        6 => "шестого",
+        7 => "седьмого",
+        8 => "восьмого",
+        9 => "девятого",
+        10 => "десятого",
+        11 => "одиннадцатого",
+        12 => "двенадцатого",
+        13 => "тринадцатого",
+        14 => "четырнадцатого",
+        15 => "пятнадцатого",
+        16 => "шестнадцатого",
+        17 => "семнадцатого",
+        18 => "восемнадцатого",
+        19 => "девятнадцатого",
+        20 => "двадцатого",
+        30 => "тридцатого",
+        40 => "сорокового",
+        50 => "пятидесятого",
+        60 => "шестидесятого",
+        70 => "семидесятого",
+        80 => "восьмидесятого",
+        90 => "девяностого",
+        100 => "сотого",
+        200 => "двухсотого",
+        300 => "трёхсотого",
+        400 => "четырёхсотого",
+        500 => "пятисотого",
+        600 => "шестисотого",
+        700 => "семисотого",
+        800 => "восьмисотого",
+        900 => "девятисотого",
+        _ => "",
+    }
+}
+
+fn ordinal_form_word(dict: &Dictionary, key: &str, form: OrdinalForm, fallback: &str) -> String {
+    number_form(dict, key, form.idx(), fallback)
+}
+
+fn ordinal_component_form(dict: &Dictionary, n: u32, form: OrdinalForm) -> String {
+    // Declinable ordinal for 0..=999 in the requested 9-form slot.
+    let h = n / 100;
+    let r = n % 100;
+    let mut parts: Vec<String> = Vec::new();
+    if h > 0 {
+        if r == 0 {
+            let key = format!("ord_{}", h * 100);
+            let fallback = ordinal_small_fallback(h * 100);
+            return ordinal_form_word(dict, &key, form, fallback);
+        }
+        parts.push(hundreds_word(dict, h));
+    }
+    if r == 0 {
+        return ordinal_form_word(dict, "ord_0", form, ordinal_small_fallback(0));
+    }
+    if r >= 20 {
+        let t = r / 10;
+        let u = r % 10;
+        if u == 0 {
+            let key = format!("ord_{}", t * 10);
+            let fallback = ordinal_small_fallback(t * 10);
+            parts.push(ordinal_form_word(dict, &key, form, fallback));
+        } else {
+            parts.push(tens_word(dict, t));
+            let key = format!("ord_{u}");
+            let fallback = ordinal_small_fallback(u);
+            parts.push(ordinal_form_word(dict, &key, form, fallback));
+        }
+    } else {
+        let key = format!("ord_{r}");
+        let fallback = ordinal_small_fallback(r);
+        parts.push(ordinal_form_word(dict, &key, form, fallback));
+    }
+    parts.join(" ")
+}
+
+fn split_words(s: &str) -> Vec<String> {
+    s.split_whitespace().map(|w| w.to_string()).collect()
+}
+
+fn number_to_words(
+    dict: &Dictionary,
+    n: u64,
+    ordinal: Option<OrdinalForm>,
+    feminine_one_two: bool,
+) -> Vec<String> {
+    if n == 0 {
+        return vec![match ordinal {
+            Some(form) => ordinal_form_word(dict, "ord_0", form, ordinal_small_fallback(0)),
+            None => number_form(dict, "0", 0, "ноль"),
+        }];
+    }
+    let billions = n / 1_000_000_000;
+    let millions = (n / 1_000_000) % 1000;
+    let thousands = (n / 1000) % 1000;
+    let units = n % 1000;
+    let mut parts: Vec<String> = Vec::new();
+
+    if billions > 0 {
+        parts.extend(cardinal_triplet(dict, billions as u32, false));
+        parts.push(scale_word(
+            dict,
+            "1000000000",
+            billions,
+            "миллиард",
+            "миллиарда",
+            "миллиардов",
+        ));
+    }
+    if millions > 0 {
+        parts.extend(cardinal_triplet(dict, millions as u32, false));
+        parts.push(scale_word(
+            dict,
+            "1000000",
+            millions,
+            "миллион",
+            "миллиона",
+            "миллионов",
+        ));
+    }
+    if thousands > 0 {
+        if let Some(form) = ordinal {
+            if units == 0 && millions == 0 && billions == 0 {
+                // Ordinal thousands: 1000 -> тысячный, 2000 -> двухтысячный,
+                // 24 000 -> fallback "двадцать четыре тысячи" + adjectival form.
+                let key = format!("ord_{}", thousands as u64 * 1000);
+                let fallback = if thousands == 1 {
+                    THOUSAND_FORMS[form.idx()].to_string()
+                } else {
+                    format!(
+                        "{} {}",
+                        cardinal_triplet(dict, thousands as u32, true).join(" "),
+                        THOUSAND_FORMS[form.idx()]
+                    )
+                };
+                let word = number_form(dict, &key, form.idx(), &fallback);
+                return split_words(&word);
+            }
+        }
+        if thousands != 1 {
+            parts.extend(cardinal_triplet(dict, thousands as u32, true));
+        }
+        parts.push(scale_word(
+            dict,
+            "1000",
+            thousands,
+            "тысяча",
+            "тысячи",
+            "тысяч",
+        ));
+    }
+    if units > 0 {
+        if let Some(form) = ordinal {
+            let s = ordinal_component_form(dict, units as u32, form);
+            parts.extend(split_words(&s));
+        } else {
+            parts.extend(cardinal_triplet(dict, units as u32, feminine_one_two));
+        }
+    } else if let Some(form) = ordinal {
+        if thousands == 0 && millions == 0 && billions == 0 {
+            parts.push(ordinal_form_word(
+                dict,
+                "ord_0",
+                form,
+                ordinal_small_fallback(0),
+            ));
+        }
+    }
+    parts
+}
+
+// ---------------------------------------------------------------------------
+// Ordinal context selection and punctuation rewriting
+// ---------------------------------------------------------------------------
+
+fn word_lower_cyr(w: &str) -> String {
+    w.chars()
+        .filter(|c| is_cyrillic_letter(*c))
+        .collect::<String>()
+}
+
+fn looks_plural_word(w: &str) -> bool {
+    let w = word_lower_cyr(w);
+    if w.is_empty() {
+        return false;
+    }
+    if w.ends_with("ые") || w.ends_with("ие") || w.ends_with("ых") || w.ends_with("их") {
+        return true;
+    }
+    // Adjectival/plural endings, excluding common singular feminine nouns in -а/-я.
+    w.ends_with('ы') || (w.ends_with('и') && !w.ends_with("ции"))
+}
+
+fn looks_instrumental_word(w: &str) -> bool {
+    let w = word_lower_cyr(w);
+    w.ends_with("ом")
+        || w.ends_with("ем")
+        || w.ends_with("ой")
+        || w.ends_with("ей")
+        || w.ends_with("ью")
+}
+
+fn year_form_for_next(next: &str, prev_prep: Option<&str>) -> Option<OrdinalForm> {
+    let _ = prev_prep;
+    Some(match next {
+        "год" => OrdinalForm::MascNom,
+        "года" => OrdinalForm::Gen,
+        "году" => OrdinalForm::Prep,
+        "годе" => OrdinalForm::Prep,
+        "годом" => OrdinalForm::Instr,
+        "годы" => OrdinalForm::PlNom,
+        "лет" | "годов" | "годах" | "годам" | "годами" => {
+            OrdinalForm::PlGen
+        }
+        "век" => OrdinalForm::MascNom,
+        "века" => OrdinalForm::Gen,
+        "веку" => OrdinalForm::Prep,
+        "веке" => OrdinalForm::Prep,
+        "веком" => OrdinalForm::Instr,
+        "века́" => OrdinalForm::Gen,
+        "веков" | "веках" | "векам" | "веками" => OrdinalForm::PlGen,
+        "веки" => OrdinalForm::PlNom,
+        "число" => OrdinalForm::NeutNom,
+        "числа" => OrdinalForm::Gen,
+        "числу" => OrdinalForm::Dat,
+        "числом" => OrdinalForm::Instr,
+        "числе" => OrdinalForm::Prep,
+        "место" => OrdinalForm::NeutNom,
+        "места" => OrdinalForm::Gen,
+        "месту" => OrdinalForm::Dat,
+        "местом" => OrdinalForm::Instr,
+        "месте" => OrdinalForm::Prep,
+        "местам" | "местами" | "местах" | "мест" => OrdinalForm::PlGen,
+        "места_pl" => OrdinalForm::PlNom,
+        _ => return None,
+    })
+}
+
+fn month_word(dict: &Dictionary, month: u32, genitive: bool) -> String {
+    let fallback = match month {
+        1 => {
+            if genitive {
+                "января"
+            } else {
+                "январь"
+            }
+        }
+        2 => {
+            if genitive {
+                "февраля"
+            } else {
+                "февраль"
+            }
+        }
+        3 => {
+            if genitive {
+                "марта"
+            } else {
+                "март"
+            }
+        }
+        4 => {
+            if genitive {
+                "апреля"
+            } else {
+                "апрель"
+            }
+        }
+        5 => {
+            if genitive {
+                "мая"
+            } else {
+                "май"
+            }
+        }
+        6 => {
+            if genitive {
+                "июня"
+            } else {
+                "июнь"
+            }
+        }
+        7 => {
+            if genitive {
+                "июля"
+            } else {
+                "июль"
+            }
+        }
+        8 => {
+            if genitive {
+                "августа"
+            } else {
+                "август"
+            }
+        }
+        9 => {
+            if genitive {
+                "сентября"
+            } else {
+                "сентябрь"
+            }
+        }
+        10 => {
+            if genitive {
+                "октября"
+            } else {
+                "октябрь"
+            }
+        }
+        11 => {
+            if genitive {
+                "ноября"
+            } else {
+                "ноябрь"
+            }
+        }
+        12 => {
+            if genitive {
+                "декабря"
+            } else {
+                "декабрь"
+            }
+        }
+        _ => return String::new(),
+    };
+    let key = format!("month_{month}");
+    number_form(dict, &key, if genitive { 1 } else { 0 }, fallback)
+}
+
+fn scale_time_word(dict: &Dictionary, key: &str, n: u64, fallback: &str) -> String {
+    number_form(dict, key, plural_form_index(n), fallback)
+}
+
+fn clock_words(dict: &Dictionary, h: u32, m: u32, sec: Option<u32>, out: &mut Vec<String>) {
+    let mut hw = number_to_words(dict, h as u64, None, false);
+    hw.push(scale_time_word(dict, "hour", h as u64, "час"));
+    out.extend(hw);
+    let mut mw = number_to_words(dict, m as u64, None, true);
+    mw.push(scale_time_word(dict, "minute", m as u64, "минута"));
+    out.extend(mw);
+    if let Some(s) = sec {
+        let mut sw = number_to_words(dict, s as u64, None, true);
+        sw.push(scale_time_word(dict, "second", s as u64, "секунда"));
+        out.extend(sw);
+    }
+}
+
+fn date_words(
+    dict: &Dictionary,
+    day: u32,
+    month: u32,
+    year: Option<u32>,
+    day_form: OrdinalForm,
+    out: &mut Vec<String>,
+) {
+    out.extend(number_to_words(dict, day as u64, Some(day_form), false));
+    let mw = month_word(dict, month, true);
+    if !mw.is_empty() {
+        out.extend(split_words(&mw));
+    }
+    if let Some(y) = year {
+        out.extend(number_to_words(
+            dict,
+            y as u64,
+            Some(OrdinalForm::Gen),
+            false,
+        ));
+        out.push("года".to_string());
+    }
+}
+
+fn fraction_denominator(dict: &Dictionary, digits: usize) -> Option<(String, String)> {
+    // (singular feminine, plural genitive)
+    match digits {
+        1 => Some((
+            number_form(dict, "frac_1", 0, "десятая"),
+            number_form(dict, "frac_1", 1, "десятых"),
+        )),
+        2 => Some((
+            number_form(dict, "frac_2", 0, "сотая"),
+            number_form(dict, "frac_2", 1, "сотых"),
+        )),
+        3 => Some((
+            number_form(dict, "frac_3", 0, "тысячная"),
+            number_form(dict, "frac_3", 1, "тысячных"),
+        )),
+        4 => {
+            let f = number_form(dict, "frac_4", 0, "десятитысячных");
+            Some((f.clone(), f))
+        }
+        5 => Some(("стотысячная".into(), "стотысячных".into())),
+        6 => Some(("миллионная".into(), "миллионных".into())),
+        _ => None,
+    }
+}
+
+fn decimal_words(dict: &Dictionary, int_part: u64, frac: &str, out: &mut Vec<String>) {
+    out.extend(number_to_words(dict, int_part, None, true));
+    let whole = if int_part % 10 == 1 && int_part % 100 != 11 {
+        number_form(dict, "whole_one", 0, "целая")
+    } else {
+        number_form(dict, "whole_many", 0, "целых")
+    };
+    out.push(whole);
+    let digits = frac.len();
+    if let Some((sing, plur)) = fraction_denominator(dict, digits) {
+        if let Ok(num) = frac.parse::<u64>() {
+            out.extend(number_to_words(dict, num, None, true));
+            let one = num % 10 == 1 && num % 100 != 11;
+            out.push(if one { sing } else { plur });
+            return;
+        }
+    }
+    // Fallback for very long fractional parts: read digits individually.
+    for ch in frac.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            out.extend(number_to_words(dict, d as u64, None, false));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrdSuffix {
+    Exact(OrdinalForm),
+    AmbiguousM,
+    AmbiguousE,
+    FemOblique,
+}
+
+fn parse_ordinal_suffix(rest: &str) -> Option<(OrdSuffix, usize)> {
+    // Longest suffix first (ASCII byte lengths; Cyrillic chars are 2 bytes).
+    const TABLE: &[(&str, OrdSuffix)] = &[
+        ("ого", OrdSuffix::Exact(OrdinalForm::Gen)),
+        ("его", OrdSuffix::Exact(OrdinalForm::Gen)),
+        ("ому", OrdSuffix::Exact(OrdinalForm::Dat)),
+        ("ему", OrdSuffix::Exact(OrdinalForm::Dat)),
+        ("ыми", OrdSuffix::Exact(OrdinalForm::PlGen)),
+        ("ими", OrdSuffix::Exact(OrdinalForm::PlGen)),
+        ("ую", OrdSuffix::FemOblique),
+        ("юю", OrdSuffix::FemOblique),
+        ("ых", OrdSuffix::Exact(OrdinalForm::PlGen)),
+        ("их", OrdSuffix::Exact(OrdinalForm::PlGen)),
+        ("ые", OrdSuffix::Exact(OrdinalForm::PlNom)),
+        ("ие", OrdSuffix::Exact(OrdinalForm::PlNom)),
+        ("ая", OrdSuffix::Exact(OrdinalForm::FemNom)),
+        ("ья", OrdSuffix::Exact(OrdinalForm::FemNom)),
+        ("яя", OrdSuffix::Exact(OrdinalForm::FemNom)),
+        ("ое", OrdSuffix::Exact(OrdinalForm::NeutNom)),
+        ("ее", OrdSuffix::Exact(OrdinalForm::NeutNom)),
+        ("ой", OrdSuffix::Exact(OrdinalForm::MascNom)),
+        ("ей", OrdSuffix::FemOblique),
+        ("ый", OrdSuffix::Exact(OrdinalForm::MascNom)),
+        ("ий", OrdSuffix::Exact(OrdinalForm::MascNom)),
+        ("ом", OrdSuffix::Exact(OrdinalForm::Prep)),
+        ("ем", OrdSuffix::Exact(OrdinalForm::Prep)),
+        ("ым", OrdSuffix::Exact(OrdinalForm::Instr)),
+        ("им", OrdSuffix::Exact(OrdinalForm::Instr)),
+        ("го", OrdSuffix::Exact(OrdinalForm::Gen)),
+        ("му", OrdSuffix::Exact(OrdinalForm::Dat)),
+        ("й", OrdSuffix::Exact(OrdinalForm::MascNom)),
+        ("я", OrdSuffix::Exact(OrdinalForm::FemNom)),
+        ("е", OrdSuffix::AmbiguousE),
+        ("м", OrdSuffix::AmbiguousM),
+        ("х", OrdSuffix::Exact(OrdinalForm::PlGen)),
+    ];
+    for (suf, kind) in TABLE {
+        if rest.starts_with(suf) {
+            let after = &rest[suf.len()..];
+            if after
+                .chars()
+                .next()
+                .map(|c| !is_cyrillic_letter(c))
+                .unwrap_or(true)
+            {
+                return Some((*kind, suf.len()));
+            }
+        }
+    }
+    None
+}
+
+fn prep_case_hint(prep: &str, next: Option<&str>) -> Option<OrdinalForm> {
+    let p = word_lower_cyr(prep);
+    if let Some(n) = next {
+        let nw = word_lower_cyr(n);
+        if is_month(&nw) {
+            return Some(match p.as_str() {
+                "на" => OrdinalForm::NeutNom,
+                "к" | "ко" | "по" => OrdinalForm::Dat,
+                "о" | "об" | "обо" | "в" | "во" => OrdinalForm::Prep,
+                _ => OrdinalForm::Gen,
+            });
+        }
+    }
+    let is_plural = next.map(looks_plural_word).unwrap_or(false);
+    if is_plural {
+        return Some(match p.as_str() {
+            "в" | "во" | "на" | "за" | "под" | "про" | "через" | "сквозь" => {
+                OrdinalForm::PlNom
+            }
+            _ => OrdinalForm::PlGen,
+        });
+    }
+    Some(match p.as_str() {
+        "без" | "до" | "для" | "из" | "изо" | "от" | "ото" | "у" | "около" | "возле" | "вокруг"
+        | "после" | "кроме" | "ради" | "среди" | "против" | "вместо" | "вне" => {
+            OrdinalForm::Gen
+        }
+        "к" | "ко" | "благодаря" | "согласно" | "вопреки" => {
+            OrdinalForm::Dat
+        }
+        "по" => OrdinalForm::Dat,
+        "о" | "об" | "обо" | "при" => OrdinalForm::Prep,
+        "над" | "перед" | "пред" | "между" => OrdinalForm::Instr,
+        "с" | "со" => {
+            if next.map(looks_instrumental_word).unwrap_or(false) {
+                OrdinalForm::Instr
+            } else {
+                OrdinalForm::Gen
+            }
+        }
+        "за" | "под" => {
+            if next.map(looks_instrumental_word).unwrap_or(false) {
+                OrdinalForm::Instr
+            } else if next.map(looks_plural_word).unwrap_or(false) {
+                OrdinalForm::PlNom
+            } else {
+                OrdinalForm::MascNom
+            }
+        }
+        "в" | "во" | "на" => {
+            if let Some(n) = next {
+                let w = word_lower_cyr(n);
+                if year_form_for_next(&w, None)
+                    .is_some_and(|f| matches!(f, OrdinalForm::Prep | OrdinalForm::Gen))
+                    && matches!(
+                        w.as_str(),
+                        "году" | "годе" | "веке" | "веку" | "числе" | "месте"
+                    )
+                {
+                    OrdinalForm::Prep
+                } else if w.ends_with('е') {
+                    OrdinalForm::Prep
+                } else if matches!(w.as_str(), "года" | "века" | "числа") {
+                    OrdinalForm::Gen
+                } else if w.ends_with('у') || w.ends_with('ю') {
+                    OrdinalForm::Prep
+                } else if looks_plural_word(&w) {
+                    OrdinalForm::PlNom
+                } else if w.ends_with('а') || w.ends_with('я') {
+                    OrdinalForm::FemNom
+                } else if w.ends_with('о') || w.ends_with('е') || w.ends_with('ё') {
+                    OrdinalForm::NeutNom
+                } else {
+                    // Accusative masculine inanimate equals nominative.
+                    OrdinalForm::MascNom
+                }
+            } else {
+                OrdinalForm::Prep
+            }
+        }
+        "через" | "про" | "сквозь" => OrdinalForm::MascNom,
+        _ => return None,
+    })
+}
+
+fn date_day_form(prev: Option<&str>) -> OrdinalForm {
+    let Some(p) = prev else {
+        return OrdinalForm::Gen;
+    };
+    match word_lower_cyr(p).as_str() {
+        "к" | "ко" | "по" => OrdinalForm::Dat,
+        "о" | "об" | "обо" => OrdinalForm::Prep,
+        "на" => OrdinalForm::NeutNom,
+        "до" | "от" | "ото" | "из" | "с" | "со" | "после" | "без" | "для" | "около" | "у" => {
+            OrdinalForm::Gen
+        }
+        _ => OrdinalForm::Gen,
+    }
+}
+
+fn select_ordinal_form(
+    prev: Option<&str>,
+    next: Option<&str>,
+    suffix: Option<OrdSuffix>,
+) -> OrdinalForm {
+    let next_w = next.map(word_lower_cyr);
+    // Explicit integral suffix forms are authoritative; only the ambiguous
+    // "-м" / "-е" abbreviations need surrounding context.
+    if let Some(suf) = suffix {
+        match suf {
+            OrdSuffix::Exact(f) => return f,
+            OrdSuffix::AmbiguousM => {
+                if let Some(p) = prev {
+                    match word_lower_cyr(p).as_str() {
+                        "с" | "со" | "за" | "под" | "над" | "перед" | "пред" | "между" => {
+                            return OrdinalForm::Instr
+                        }
+                        "к" | "ко" | "по" => return OrdinalForm::Dat,
+                        _ => {}
+                    }
+                }
+                if next_w
+                    .as_deref()
+                    .map(looks_instrumental_word)
+                    .unwrap_or(false)
+                {
+                    return OrdinalForm::Instr;
+                }
+                return OrdinalForm::Prep;
+            }
+            OrdSuffix::AmbiguousE => {
+                if let Some(n) = next {
+                    let nw = word_lower_cyr(n);
+                    if !is_month(&nw)
+                        && (looks_plural_word(&nw) || nw.ends_with('а') || nw.ends_with('я'))
+                    {
+                        return OrdinalForm::PlNom;
+                    }
+                }
+                return OrdinalForm::NeutNom;
+            }
+            OrdSuffix::FemOblique => {
+                if let Some(p) = prev {
+                    if let Some(f) = prep_case_hint(p, next) {
+                        return f;
+                    }
+                }
+                return OrdinalForm::FemNom;
+            }
+        }
+    }
+    if let Some(p) = prev {
+        if let Some(f) = prep_case_hint(p, next) {
+            return f;
+        }
+    }
+    if let Some(n) = next_w.as_deref() {
+        if let Some(f) = year_form_for_next(n, prev) {
+            return f;
+        }
+        if is_month(n) {
+            return OrdinalForm::Gen;
+        }
+        if looks_instrumental_word(n) {
+            return OrdinalForm::Instr;
+        }
+        if looks_plural_word(n) {
+            return OrdinalForm::PlNom;
+        }
+        if n.ends_with('а') || n.ends_with('я') || n.ends_with('ь') && n.chars().count() <= 5 {
+            // This branch only handles feminine-looking nouns when not matched
+            // above; common masculine -ь words are rare in ordinal contexts.
+            if n.ends_with('а') || n.ends_with('я') {
+                return OrdinalForm::FemNom;
+            }
+        }
+        if n.ends_with('о') || n.ends_with('е') || n.ends_with('ё') {
+            return OrdinalForm::NeutNom;
+        }
+        if n.ends_with('у') || n.ends_with('ю') {
+            return OrdinalForm::Dat;
+        }
+        return OrdinalForm::MascNom;
+    }
+    OrdinalForm::MascNom
+}
+
+fn needs_ordinal_context(prev: Option<&str>, next: Option<&str>) -> bool {
+    let _ = prev;
+    let Some(n) = next else {
+        return false;
+    };
+    let w = word_lower_cyr(n);
+    is_month(&w) || year_form_for_next(&w, None).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Word-to-phoneme conversion
+// ---------------------------------------------------------------------------
+
+fn is_vowel_char(c: char) -> bool {
+    matches!(c, 'а' | 'е' | 'ё' | 'и' | 'о' | 'у' | 'ы' | 'э' | 'ю' | 'я')
+}
+
+fn is_palatalizing(c: char) -> bool {
+    matches!(c, 'е' | 'ё' | 'и' | 'ю' | 'я' | 'ь')
+}
+
+fn is_hard_consonant_letter(c: char) -> bool {
+    matches!(c, 'ж' | 'ш' | 'ц')
+}
+
+fn is_always_soft(c: char) -> bool {
+    matches!(c, 'ч' | 'щ' | 'й')
+}
+
+fn is_consonant_char(c: char) -> bool {
+    matches!(
+        c,
+        'б' | 'в'
+            | 'г'
+            | 'д'
+            | 'ж'
+            | 'з'
+            | 'й'
+            | 'к'
+            | 'л'
+            | 'м'
+            | 'н'
+            | 'п'
+            | 'р'
+            | 'с'
+            | 'т'
+            | 'ф'
+            | 'х'
+            | 'ц'
+            | 'ч'
+            | 'ш'
+            | 'щ'
+    )
+}
+
+fn stress_of_word_ctx(
+    word: &str,
+    dict: &Dictionary,
+    override_stress: Option<usize>,
+) -> Option<usize> {
+    let chars: Vec<char> = word.chars().collect();
+    let vpos: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter(|(_, &c)| is_vowel_char(c))
+        .map(|(i, _)| i)
+        .collect();
+    if vpos.is_empty() {
+        return None;
+    }
+    if let Some(s) = override_stress {
+        return Some(s.min(vpos.len() - 1));
+    }
+    if let Some(e) = dict.words.get(word) {
+        if let Some(s) = e.stress {
+            return Some(s.min(vpos.len() - 1));
+        }
+    }
+    if let Some(i) = vpos.iter().position(|&p| chars[p] == 'ё') {
+        return Some(i);
+    }
+    if vpos.len() == 1 {
+        return Some(0);
+    }
+    // Rule heuristics.
+    if word.ends_with("ение") || word.ends_with("ание") || word.ends_with("яние") {
+        // stress on the suffix vowel before -ние (е/а/я)
+        let idx = vpos.len().saturating_sub(3);
+        return Some(idx);
+    }
+    if word.ends_with("ированный")
+        || word.ends_with("ированы")
+        || word.ends_with("ировать")
+        || word.ends_with("ировал")
+    {
+        // find 'и' preceding "ровать" (vowel ordinal counting from chars)
+        let target = word
+            .char_indices()
+            .filter(|(_, c)| *c == 'и')
+            .last()
+            .map(|(bi, _)| {
+                chars[..word[..bi].chars().count()]
+                    .iter()
+                    .filter(|&&c| is_vowel_char(c))
+                    .count()
+            });
+        if let Some(t) = target {
+            if t < vpos.len() {
+                return Some(t);
+            }
+        }
+    }
+    if word.ends_with("ой") && vpos.len() >= 2 {
+        // adjectives/verbs like большой, простой, тобой
+        return Some(vpos.len() - 1);
+    }
+    // Fallback: Russian words ending in -о often have final stress (кино, окно).
+    if word.ends_with('о') && vpos.len() >= 2 {
+        return Some(vpos.len() - 1);
+    }
+    // Suffix-based stress model learned from the embedded stress lexicon.
+    let chars2: Vec<char> = word.chars().collect();
+    let maxlen = 5.min(chars2.len());
+    for len in (1..=maxlen).rev() {
+        let suf: String = chars2[chars2.len() - len..].iter().collect();
+        if let Some(counts) = dict.suffix_stress.get(&suf) {
+            let total: u32 = counts.iter().sum();
+            if total >= 2 {
+                let mut best_fe = 0usize;
+                let mut best_c = 0u32;
+                for fe in 1..=5usize {
+                    if counts[fe] > best_c {
+                        best_c = counts[fe];
+                        best_fe = fe;
+                    }
+                }
+                if best_c * 2 >= total && best_fe >= 1 && best_fe <= vpos.len() {
+                    return Some(vpos.len() - best_fe);
+                }
+            }
+        }
+    }
+    Some(0)
+}
+
+/// Resolve context-sensitive homograph stress. Conditional rules win over a
+/// `-` default; the caller falls back to the stress dictionary.
+fn resolve_homograph_stress(
+    word: &str,
+    prev: Option<&str>,
+    next: Option<&str>,
+    dict: &Dictionary,
+) -> Option<usize> {
+    let rules = dict.homographs.get(word)?;
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    let mut default = None;
+    for rule in rules {
+        let is_default = rule.prev.is_none() && rule.next.is_none();
+        if is_default {
+            if default.is_none() {
+                default = Some(rule.stress);
+            }
+            continue;
+        }
+        let prev_ok = rule
+            .prev
+            .as_deref()
+            .map_or(true, |p| prev.map_or(false, |w| same(p, w)));
+        let next_ok = rule
+            .next
+            .as_deref()
+            .map_or(true, |n| next.map_or(false, |w| same(n, w)));
+        if prev_ok && next_ok {
+            return Some(rule.stress);
+        }
+    }
+    default
+}
+
+fn consonant_raw(c: char, soft: bool) -> Option<char> {
+    let pair = match c {
+        'п' => ('p', 'P'),
+        'б' => ('b', 'B'),
+        'т' => ('t', 'T'),
+        'д' => ('d', 'D'),
+        'к' => ('k', 'K'),
+        'г' => ('g', 'G'),
+        'ф' => ('f', 'F'),
+        'в' => ('v', 'V'),
+        'м' => ('m', 'M'),
+        'н' => ('n', 'N'),
+        'л' => ('l', 'L'),
+        'р' => ('r', 'R'),
+        'с' => ('s', 'C'),
+        'з' => ('z', 'w'),
+        'х' => ('x', 'X'),
+        _ => {
+            return match c {
+                'ж' => Some('Z'),
+                'ш' => Some('S'),
+                'ц' => Some('c'),
+                'ч' => Some('Q'),
+                'щ' => Some('W'),
+                'й' => Some('j'),
+                _ => None,
+            };
+        }
+    };
+    Some(if soft { pair.1 } else { pair.0 })
+}
+
+fn raw_devoice(c: char) -> Option<char> {
+    match c {
+        'b' => Some('p'),
+        'B' => Some('P'),
+        'd' => Some('t'),
+        'D' => Some('T'),
+        'g' => Some('k'),
+        'G' => Some('K'),
+        'v' => Some('f'),
+        'V' => Some('F'),
+        'z' => Some('s'),
+        'w' => Some('C'),
+        'Z' => Some('S'),
+        _ => None,
+    }
+}
+fn raw_voice(c: char) -> Option<char> {
+    match c {
+        'p' => Some('b'),
+        'P' => Some('B'),
+        't' => Some('d'),
+        'T' => Some('D'),
+        'k' => Some('g'),
+        'K' => Some('G'),
+        'f' => Some('v'),
+        'F' => Some('V'),
+        's' => Some('z'),
+        'C' => Some('w'),
+        'S' => Some('Z'),
+        _ => None,
+    }
+}
+fn is_obstruent_raw(c: char) -> bool {
+    matches!(
+        c,
+        'b' | 'B'
+            | 'd'
+            | 'D'
+            | 'g'
+            | 'G'
+            | 'v'
+            | 'V'
+            | 'z'
+            | 'w'
+            | 'Z'
+            | 'p'
+            | 'P'
+            | 't'
+            | 'T'
+            | 'k'
+            | 'K'
+            | 'f'
+            | 'F'
+            | 's'
+            | 'S'
+            | 'C'
+            | 'c'
+            | 'Q'
+    )
+}
+fn is_voiced_raw(c: char) -> bool {
+    matches!(
+        c,
+        'b' | 'B' | 'd' | 'D' | 'g' | 'G' | 'v' | 'V' | 'z' | 'w' | 'Z'
+    )
+}
+
+/// Utterance-level Russian voicing assimilation and final devoicing on raw phones.
+pub fn apply_voicing_chars(cs: &mut [char]) {
+    if let Some(last) = cs.last_mut().copied() {
+        if let Some(dv) = raw_devoice(last) {
+            if let Some(slot) = cs.last_mut() {
+                *slot = dv;
+            }
+        }
+    }
+    if cs.len() >= 2 {
+        for i in (0..cs.len() - 1).rev() {
+            let cur = cs[i];
+            let nxt = cs[i + 1];
+            if is_obstruent_raw(cur) && is_obstruent_raw(nxt) {
+                if matches!(nxt, 'v' | 'V') {
+                    continue;
+                }
+                if is_voiced_raw(nxt) {
+                    if !is_voiced_raw(cur) {
+                        if let Some(v) = raw_voice(cur) {
+                            cs[i] = v;
+                        }
+                    }
+                } else if is_voiced_raw(cur) {
+                    if let Some(dv) = raw_devoice(cur) {
+                        cs[i] = dv;
+                    }
+                }
+            }
+        }
+    }
+    if cs.len() >= 2 {
+        for i in 0..cs.len() - 1 {
+            if matches!(cs[i], 'v' | 'V')
+                && is_obstruent_raw(cs[i + 1])
+                && !is_voiced_raw(cs[i + 1])
+                && !matches!(cs[i + 1], 'v' | 'V')
+            {
+                if let Some(dv) = raw_devoice(cs[i]) {
+                    cs[i] = dv;
+                }
+            }
+        }
+    }
+}
+
+/// String-slice wrapper used by external callers/tests.
+pub fn apply_voicing_raw(phones: &mut Vec<String>) {
+    let mut cs: Vec<char> = phones.iter().filter_map(|s| s.chars().next()).collect();
+    apply_voicing_chars(&mut cs);
+    for (p, ch) in phones.iter_mut().zip(cs.into_iter()) {
+        *p = ch.to_string();
+    }
+}
+
+/// Convert a single word (Cyrillic, lowercase) to Zarya raw phones.
+/// No word-level voicing is applied here; callers call `apply_voicing_raw`
+/// on the utterance phone sequence so cross-word sandhi matches the engine.
+fn word_to_phones_ctx(
+    word: &str,
+    dict: &Dictionary,
+    prev: Option<&str>,
+    next: Option<&str>,
+) -> Vec<(String, bool)> {
+    let lw = word.to_lowercase();
+    if let Some(e) = dict.words.get(&lw) {
+        if let Some(ph) = &e.phones {
+            let n = ph.len();
+            return ph
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.clone(), i + 1 == n))
+                .collect();
+        }
+    }
+    let fixed_opt: Option<&str> = match lw.as_str() {
+        "что" => Some("Sto"),
+        "чтобы" => Some("StobI"),
+        "чтоб" => Some("Stop"),
+        "конечно" => Some("k^NeSn@"),
+        "сегодня" => Some("C$vodN$"),
+        "пожалуйста" => Some("p^ZalJst@"),
+        "россии" => Some("r^Ci"),
+        "и" => Some("$"),
+        _ => None,
+    };
+    if let Some(s) = fixed_opt {
+        let chars: Vec<char> = s.chars().collect();
+        let n = chars.len();
+        return chars
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| (c.to_string(), i + 1 == n))
+            .collect();
+    }
+    let homograph = resolve_homograph_stress(&lw, prev, next, dict);
+    let stress = stress_of_word_ctx(&lw, dict, homograph).unwrap_or(0);
+    let mut w: String = lw.clone();
+    let exc: [&str; 7] = [
+        "много",
+        "строго",
+        "дорого",
+        "долго",
+        "немного",
+        "намного",
+        "недорого",
+    ];
+    let nchars = w.chars().count();
+    if w.ends_with("ого")
+        && (nchars > 4 || matches!(w.as_str(), "того" | "кого" | "чего"))
+        && !exc.contains(&w.as_str())
+    {
+        let mut cs: Vec<char> = w.chars().collect();
+        let n = cs.len();
+        cs[n - 2] = 'в';
+        w = cs.into_iter().collect();
+    } else if w.ends_with("его") && nchars >= 3 && !exc.contains(&w.as_str()) {
+        let mut cs: Vec<char> = w.chars().collect();
+        let n = cs.len();
+        cs[n - 2] = 'в';
+        w = cs.into_iter().collect();
+    }
+    w = w.replace("шепот", "шёпот").replace("желтый", "жёлтый");
+    for (a, b) in [
+        ("стл", "сл"),
+        ("лнц", "нц"),
+        ("рдц", "рц"),
+        ("здн", "зн"),
+        ("стн", "сн"),
+        ("вств", "ств"),
+    ] {
+        w = w.replace(a, b);
+    }
+    let chars: Vec<char> = w.chars().collect();
+    let n = chars.len();
+    let mut soft = vec![false; n];
+    for i in 0..n {
+        let c = chars[i];
+        if is_vowel_char(c) || c == 'ь' || c == 'ъ' {
+            continue;
+        }
+        if is_always_soft(c) {
+            soft[i] = true;
+            continue;
+        }
+        if is_hard_consonant_letter(c) {
+            soft[i] = false;
+            continue;
+        }
+        if i + 1 < n && is_palatalizing(chars[i + 1]) {
+            soft[i] = true;
+        }
+    }
+    if n >= 2 {
+        for i in (0..n - 1).rev() {
+            let c = chars[i];
+            if c == 'с' || c == 'з' {
+                let j = i + 1;
+                if matches!(chars[j], 'т' | 'д' | 'с' | 'з' | 'н' | 'л') && soft[j] {
+                    soft[i] = true;
+                }
+            }
+        }
+    }
+    let mut out: Vec<char> = Vec::new();
+    let mut prev_phoneme_soft = false;
+    let mut i = 0usize;
+    let mut vord: i32 = -1;
+    while i < n {
+        let c = chars[i];
+        if c == 'ь' || c == 'ъ' {
+            i += 1;
+            continue;
+        }
+        if is_vowel_char(c) {
+            vord += 1;
+            let stressed = vord == stress as i32 || c == 'ё';
+            let prev_char = if i > 0 { Some(chars[i - 1]) } else { None };
+            let iotable = matches!(c, 'е' | 'ё' | 'ю' | 'я');
+            let iotated = iotable
+                && match prev_char {
+                    None => true,
+                    Some(p) => is_vowel_char(p) || p == 'ь' || p == 'ъ' || !is_consonant_char(p),
+                };
+            let after_soft = if iotated {
+                true
+            } else if i == 0 && c == 'и' {
+                true
+            } else {
+                prev_phoneme_soft
+            };
+            let after_hard_sib = matches!(prev_char, Some('ж') | Some('ш') | Some('ц'));
+            let after_ts = matches!(prev_char, Some('ц'));
+            let first_pretonic = vord + 1 == stress as i32;
+            let mut drop_j = false;
+            if iotated && !stressed && c == 'я' {
+                if let Some(p) = prev_char {
+                    if is_vowel_char(p) {
+                        drop_j = true;
+                    }
+                }
+            }
+            if iotated && !drop_j {
+                out.push('j');
+            }
+            let raw: char = match c {
+                'а' => {
+                    if stressed {
+                        if after_soft {
+                            'A'
+                        } else {
+                            'a'
+                        }
+                    } else if after_soft {
+                        '$'
+                    } else if first_pretonic {
+                        '^'
+                    } else if after_hard_sib {
+                        if after_ts {
+                            '@'
+                        } else {
+                            'I'
+                        }
+                    } else {
+                        '@'
+                    }
+                }
+                'о' => {
+                    if stressed {
+                        if after_soft {
+                            'O'
+                        } else {
+                            'o'
+                        }
+                    } else if after_soft {
+                        '$'
+                    } else if first_pretonic {
+                        '^'
+                    } else if after_hard_sib {
+                        if after_ts {
+                            '@'
+                        } else {
+                            'I'
+                        }
+                    } else {
+                        '@'
+                    }
+                }
+                'у' => {
+                    if stressed {
+                        if after_soft {
+                            'U'
+                        } else {
+                            'u'
+                        }
+                    } else if after_soft {
+                        'Y'
+                    } else {
+                        'J'
+                    }
+                }
+                'ы' => {
+                    if stressed {
+                        'y'
+                    } else {
+                        'I'
+                    }
+                }
+                'и' => {
+                    if !after_soft {
+                        if stressed {
+                            'y'
+                        } else {
+                            'I'
+                        }
+                    } else if stressed {
+                        'i'
+                    } else {
+                        '$'
+                    }
+                }
+                'э' => {
+                    if stressed {
+                        'E'
+                    } else {
+                        'I'
+                    }
+                }
+                'е' => {
+                    if iotated {
+                        if stressed {
+                            'e'
+                        } else {
+                            '$'
+                        }
+                    } else if after_hard_sib {
+                        if stressed {
+                            'E'
+                        } else {
+                            'I'
+                        }
+                    } else if after_soft {
+                        if stressed {
+                            'e'
+                        } else {
+                            '$'
+                        }
+                    } else if stressed {
+                        'E'
+                    } else {
+                        'I'
+                    }
+                }
+                'ё' => {
+                    if after_hard_sib {
+                        'o'
+                    } else if after_soft {
+                        'O'
+                    } else {
+                        'o'
+                    }
+                }
+                'ю' => {
+                    if after_soft {
+                        if stressed {
+                            'U'
+                        } else {
+                            'Y'
+                        }
+                    } else if stressed {
+                        'u'
+                    } else {
+                        'J'
+                    }
+                }
+                'я' => {
+                    if after_soft {
+                        if stressed {
+                            'A'
+                        } else if drop_j && lw.ends_with("яя") {
+                            '@'
+                        } else {
+                            '$'
+                        }
+                    } else if stressed {
+                        'a'
+                    } else if first_pretonic {
+                        '^'
+                    } else if after_hard_sib {
+                        if after_ts {
+                            '@'
+                        } else {
+                            'I'
+                        }
+                    } else {
+                        '@'
+                    }
+                }
+                _ => '\0',
+            };
+            if raw != '\0' {
+                out.push(raw);
+            }
+            prev_phoneme_soft = after_soft;
+            i += 1;
+            continue;
+        }
+        if c == 'с' && i + 1 < n && chars[i + 1] == 'ч' {
+            out.push('W');
+            prev_phoneme_soft = true;
+            i += 2;
+            continue;
+        }
+        if c == 'з' && i + 1 < n && chars[i + 1] == 'ч' {
+            out.push('W');
+            prev_phoneme_soft = true;
+            i += 2;
+            continue;
+        }
+        if (c == 'ж' && i + 1 < n && chars[i + 1] == 'ж')
+            || (c == 'з' && i + 1 < n && chars[i + 1] == 'ж')
+        {
+            out.push('Z');
+            prev_phoneme_soft = false;
+            i += 2;
+            continue;
+        }
+        if c == 'т' && i + 2 < n && chars[i + 1] == 'с' && chars[i + 2] == 'я' {
+            out.push('c');
+            out.push('@');
+            prev_phoneme_soft = false;
+            i += 3;
+            continue;
+        }
+        if c == 'т'
+            && i + 3 < n
+            && chars[i + 1] == 'ь'
+            && chars[i + 2] == 'с'
+            && chars[i + 3] == 'я'
+        {
+            out.push('c');
+            out.push('@');
+            prev_phoneme_soft = false;
+            i += 4;
+            continue;
+        }
+        if i + 1 < n && chars[i + 1] == c && c != 'ь' && c != 'ъ' {
+            let soft_i = soft[i] || soft[i + 1];
+            if let Some(raw) = consonant_raw(c, soft_i) {
+                out.push(raw);
+                prev_phoneme_soft = soft_i && !is_hard_consonant_letter(c);
+            }
+            i += 2;
+            continue;
+        }
+        if c == 'д' && i + 1 < n && chars[i + 1] == 'ц' {
+            i += 1;
+            continue;
+        }
+        if c == 'с' && i + 2 < n && chars[i + 1] == 'с' && chars[i + 2] == 'к' {
+            if let Some(raw) = consonant_raw('с', soft[i]) {
+                out.push(raw);
+                prev_phoneme_soft = soft[i];
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(raw) = consonant_raw(c, soft[i]) {
+            out.push(raw);
+            let is_soft = soft[i] || is_always_soft(c);
+            prev_phoneme_soft = is_soft && !is_hard_consonant_letter(c);
+        }
+        i += 1;
+    }
+    let len = out.len();
+    out.into_iter()
+        .enumerate()
+        .map(|(k, ch)| (ch.to_string(), k + 1 == len))
+        .collect()
+}
+
+/// Expand abbreviations pre-tokenization, longest key first, on word
+/// boundaries. Trailing dots inside a matched abbreviation do not split a
+/// sentence; a sentence-final abbreviation period is preserved as a pause
+/// marker when the abbreviation ended the text.
+fn expand_abbreviations(text: &str, dict: &Dictionary) -> String {
+    if dict.abbreviations.is_empty() {
+        return text.to_string();
+    }
+    let mut keys: Vec<(&str, &str)> = dict
+        .abbreviations
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    keys.sort_by(|a, b| {
+        b.0.chars()
+            .count()
+            .cmp(&a.0.chars().count())
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut i = 0usize;
+    while i < text.len() {
+        let prev_char = text[..i].chars().next_back();
+        let boundary_before = match prev_char {
+            None => true,
+            Some(c) => !c.is_alphanumeric(),
+        };
+        let mut matched: Option<(usize, &str, &str)> = None;
+        if boundary_before {
+            for (key, expansion) in &keys {
+                if key.is_empty() || !text[i..].starts_with(key) {
+                    continue;
+                }
+                let end = i + key.len();
+                let boundary_after = match text[end..].chars().next() {
+                    None => true,
+                    Some(c) => !c.is_alphanumeric(),
+                };
+                if boundary_after {
+                    matched = Some((end, expansion, key));
+                    break;
+                }
+            }
+        }
+        if let Some((end, expansion, key)) = matched {
+            out.push_str(expansion);
+            if key.ends_with('.') && text[end..].trim().is_empty() {
+                out.push('.');
+            }
+            i = end;
+        } else {
+            let c = text[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+enum TokKind {
+    Word(String),
+    Number {
+        value: u64,
+        suffix: Option<OrdSuffix>,
+    },
+    Clock {
+        h: u32,
+        m: u32,
+        s: Option<u32>,
+    },
+    Date {
+        day: u32,
+        month: u32,
+        year: Option<u32>,
+    },
+    Decimal {
+        int: u64,
+        frac: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Tok {
+    kind: TokKind,
+    pause_after: u32,
+}
+
+fn tok_surface(kind: &TokKind) -> Option<String> {
+    match kind {
+        TokKind::Word(w) => Some(w.clone()),
+        TokKind::Number { value, .. } => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_numeric_at(text: &str, pos: usize) -> (TokKind, usize) {
+    let b = text.as_bytes();
+    let mut p = pos;
+    while p < b.len() && b[p].is_ascii_digit() {
+        p += 1;
+    }
+    let a_str = &text[pos..p];
+    let a_val: u64 = a_str.parse().unwrap_or(0);
+    // Clock: H:MM or H:MM:SS (validated ranges; otherwise punctuation wins).
+    if p + 1 < b.len() && b[p] == b':' && b[p + 1].is_ascii_digit() {
+        let m_start = p + 1;
+        let mut q = m_start;
+        while q < b.len() && b[q].is_ascii_digit() {
+            q += 1;
+        }
+        let m_str = &text[m_start..q];
+        let m_val: u32 = m_str.parse().unwrap_or(99);
+        let h_ok = a_str.len() <= 2 && a_val <= 23;
+        let m_ok = m_str.len() <= 2 && m_val <= 59;
+        if h_ok && m_ok {
+            let mut end = q;
+            let mut sec = None;
+            if end + 1 < b.len() && b[end] == b':' && b[end + 1].is_ascii_digit() {
+                let s_start = end + 1;
+                let mut r = s_start;
+                while r < b.len() && b[r].is_ascii_digit() {
+                    r += 1;
+                }
+                let s_str = &text[s_start..r];
+                let s_val: u32 = s_str.parse().unwrap_or(99);
+                if s_str.len() <= 2 && s_val <= 59 {
+                    sec = Some(s_val);
+                    end = r;
+                }
+            }
+            return (
+                TokKind::Clock {
+                    h: a_val as u32,
+                    m: m_val,
+                    s: sec,
+                },
+                end,
+            );
+        }
+    }
+    // Decimal comma, dot-date or dot-decimal.
+    if p + 1 < b.len() && (b[p] == b'.' || b[p] == b',') && b[p + 1].is_ascii_digit() {
+        let sep = b[p];
+        let b_start = p + 1;
+        let mut q = b_start;
+        while q < b.len() && b[q].is_ascii_digit() {
+            q += 1;
+        }
+        let b_str = &text[b_start..q];
+        let b_val: u64 = b_str.parse().unwrap_or(0);
+        if sep == b'.' {
+            // Full dot-date DD.MM.YYYY (also accepts D.M.YYYY).
+            if q + 1 < b.len() && b[q] == b'.' && b[q + 1].is_ascii_digit() {
+                let c_start = q + 1;
+                let mut r = c_start;
+                while r < b.len() && b[r].is_ascii_digit() {
+                    r += 1;
+                }
+                let c_str = &text[c_start..r];
+                if a_str.len() <= 2
+                    && b_str.len() <= 2
+                    && (1..=31).contains(&a_val)
+                    && (1..=12).contains(&b_val)
+                    && (c_str.len() == 2 || c_str.len() == 4)
+                {
+                    let y: u32 = c_str.parse().unwrap_or(0);
+                    let year = if c_str.len() == 2 {
+                        if y < 50 {
+                            2000 + y
+                        } else {
+                            1900 + y
+                        }
+                    } else {
+                        y
+                    };
+                    return (
+                        TokKind::Date {
+                            day: a_val as u32,
+                            month: b_val as u32,
+                            year: Some(year),
+                        },
+                        r,
+                    );
+                }
+            }
+            // Dot date without year: only unambiguous DD.MM form.
+            if a_str.len() == 2
+                && b_str.len() == 2
+                && (1..=31).contains(&a_val)
+                && (1..=12).contains(&b_val)
+            {
+                return (
+                    TokKind::Date {
+                        day: a_val as u32,
+                        month: b_val as u32,
+                        year: None,
+                    },
+                    q,
+                );
+            }
+            return (
+                TokKind::Decimal {
+                    int: a_val,
+                    frac: b_str.to_string(),
+                },
+                q,
+            );
+        }
+        return (
+            TokKind::Decimal {
+                int: a_val,
+                frac: b_str.to_string(),
+            },
+            q,
+        );
+    }
+    // Ordinal suffix after hyphen: 1-й, 21-го, 2024-м, ...
+    if p < b.len() && b[p] == b'-' {
+        let rest = &text[p + 1..];
+        if let Some((suf, used)) = parse_ordinal_suffix(rest) {
+            return (
+                TokKind::Number {
+                    value: a_val,
+                    suffix: Some(suf),
+                },
+                p + 1 + used,
+            );
+        }
+    }
+    (
+        TokKind::Number {
+            value: a_val,
+            suffix: None,
+        },
+        p,
+    )
+}
+
+/// Convert normalized text into synthesis segments.
+pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
+    let text = normalize_text(text);
+    let text = expand_abbreviations(&text, dict);
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut tokens: Vec<Tok> = Vec::new();
+
+    fn build_segment(
+        tokens: &mut Vec<Tok>,
+        dict: &Dictionary,
+        trailing_ms: u32,
+        question: bool,
+        exclaim: bool,
+    ) -> Segment {
+        let mut items: Vec<TargetItem> = Vec::new();
+        let ntok = tokens.len();
+        for idx in 0..ntok {
+            let kind = tokens[idx].kind.clone();
+            let pause = tokens[idx].pause_after;
+            let prev_surface = if idx > 0 {
+                tok_surface(&tokens[idx - 1].kind)
+            } else {
+                None
+            };
+            let next_surface = tokens.get(idx + 1).and_then(|t| tok_surface(&t.kind));
+            let prev_word = if idx > 0 {
+                match &tokens[idx - 1].kind {
+                    TokKind::Word(w) => Some(w.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let next_word = tokens.get(idx + 1).and_then(|t| match &t.kind {
+                TokKind::Word(w) => Some(w.clone()),
+                _ => None,
+            });
+            let mut expanded: Vec<String> = Vec::new();
+            match kind {
+                TokKind::Word(w) => expanded.push(w),
+                TokKind::Number { value, suffix } => {
+                    let ordinal = if suffix.is_some()
+                        || needs_ordinal_context(prev_word.as_deref(), next_word.as_deref())
+                    {
+                        Some(select_ordinal_form(
+                            prev_word.as_deref(),
+                            next_word.as_deref(),
+                            suffix,
+                        ))
+                    } else {
+                        None
+                    };
+                    let fem = ends_feminine_noun(next_word.as_deref(), value);
+                    expanded.extend(number_to_words(dict, value, ordinal, fem));
+                }
+                TokKind::Clock { h, m, s } => clock_words(dict, h, m, s, &mut expanded),
+                TokKind::Date { day, month, year } => {
+                    let form = date_day_form(prev_word.as_deref());
+                    date_words(dict, day, month, year, form, &mut expanded);
+                }
+                TokKind::Decimal { int, frac } => decimal_words(dict, int, &frac, &mut expanded),
+            }
+            for w in expanded {
+                let ph =
+                    word_to_phones_ctx(&w, dict, prev_surface.as_deref(), next_surface.as_deref());
+                let n = ph.len();
+                for (pi, (sym, wb)) in ph.into_iter().enumerate() {
+                    let last = pi + 1 == n;
+                    items.push(TargetItem::Phone(TargetPhone {
+                        sym,
+                        words_after: wb && (last || !wb),
+                    }));
+                }
+            }
+            if pause > 0 {
+                items.push(TargetItem::PauseMs(pause));
+            }
+        }
+        tokens.clear();
+        Segment {
+            items,
+            trailing_pause_ms: trailing_ms,
+            question,
+            exclaim,
+        }
+    }
+
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = text[i..].chars().next().unwrap();
+        if c.is_ascii_digit() {
+            let (kind, next) = parse_numeric_at(&text, i);
+            tokens.push(Tok {
+                kind,
+                pause_after: 0,
+            });
+            i = next;
+            continue;
+        }
+        if is_cyrillic_letter(c) {
+            let start = i;
+            i += c.len_utf8();
+            while i < bytes.len() {
+                let nc = text[i..].chars().next().unwrap();
+                if is_cyrillic_letter(nc) {
+                    i += nc.len_utf8();
+                } else if nc == '-'
+                    && text[i + 1..]
+                        .chars()
+                        .next()
+                        .map_or(false, is_cyrillic_letter)
+                {
+                    // Hyphenated compound word (e.g. Санкт-Петербург).
+                    i += 1;
+                    let hc = text[i..].chars().next().unwrap();
+                    i += hc.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(Tok {
+                kind: TokKind::Word(text[start..i].to_string()),
+                pause_after: 0,
+            });
+            continue;
+        }
+        i += c.len_utf8();
+        match c {
+            ',' | ';' | ':' => {
+                if let Some(last) = tokens.last_mut() {
+                    last.pause_after = last.pause_after.max(140);
+                }
+            }
+            '—' | '-' => {
+                if let Some(last) = tokens.last_mut() {
+                    last.pause_after = last.pause_after.max(260);
+                }
+            }
+            '.' | '!' | '?' | '…' => {
+                if !tokens.is_empty() {
+                    let question = c == '?';
+                    let exclaim = c == '!';
+                    let seg = build_segment(&mut tokens, dict, 500, question, exclaim);
+                    if !seg.items.is_empty() {
+                        segments.push(seg);
+                    }
+                }
+            }
+            '\n' | '\r' => {
+                if !tokens.is_empty() {
+                    let seg = build_segment(&mut tokens, dict, 500, false, false);
+                    if !seg.items.is_empty() {
+                        segments.push(seg);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !tokens.is_empty() {
+        let seg = build_segment(&mut tokens, dict, 0, false, false);
+        if !seg.items.is_empty() {
+            segments.push(seg);
+        }
+    }
+    segments
+}

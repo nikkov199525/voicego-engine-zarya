@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked
+
+      - name: Build release library and binary
+        run: cargo build --release --locked
+
+      - name: Run tests without private voice packs
+        run: cargo test --release --locked
+
+      - name: Build C ABI artifacts
+        run: ./scripts/build_ffi.sh --locked
+
+      - name: C ABI smoke with synthetic voice pack
+        run: |
+          python3 scripts/make_synthetic_pack.py build/ci-voices/sonya
+          ./scripts/ffi_c_test.sh build/ci-voices/sonya
+
+      - name: Check shared library linkage
+        run: |
+          ldd dist/lib/libzarya_tts.so | tee build/ldd.txt
+          if grep -vE 'linux-vdso|libgcc_s\.so|libm\.so|libc\.so|ld-linux' build/ldd.txt | grep -q '=>'; then
+            echo "unexpected runtime dependency" >&2
+            exit 1
+          fi
+          nm -D --defined-only dist/lib/libzarya_tts.so | grep ' zarya_tts_' | sort
+
+      - name: Deterministic bundle dry run
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          ./scripts/package_release.sh "$VERSION" linux-amd64 "v$VERSION" build/dry-run-assets
+          ./scripts/package_release.sh "$VERSION" linux-amd64 "v$VERSION" build/dry-run-assets-2
+          cmp build/dry-run-assets/zarya-tts-${VERSION}-linux-amd64.tar.gz \
+              build/dry-run-assets-2/zarya-tts-${VERSION}-linux-amd64.tar.gz
+          tar -tzf build/dry-run-assets/zarya-tts-${VERSION}-linux-amd64.tar.gz
+
+      - name: Deterministic voice pack bundle dry run
+        run: |
+          python3 scripts/make_synthetic_pack.py build/vp-src/sonya
+          ./scripts/package_voicepack.sh build/vp-src/sonya build/vp-out-1
+          ./scripts/package_voicepack.sh build/vp-src/sonya build/vp-out-2
+          cmp build/vp-out-1/zarya-voice-sonya-1.0.0.tar.gz \
+              build/vp-out-2/zarya-voice-sonya-1.0.0.tar.gz
+          tar -tzf build/vp-out-1/zarya-voice-sonya-1.0.0.tar.gz

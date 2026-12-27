@@ -1,0 +1,244 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use zarya_tts::{SynthEngine, SynthError, SynthParams};
+
+fn pack_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("ZARYA_TEST_PACK") {
+        let p = PathBuf::from(p);
+        if p.join("meta.tsv").is_file() {
+            return Some(p);
+        }
+    }
+    let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("voices/sonya");
+    if local.join("meta.tsv").is_file() {
+        return Some(local);
+    }
+    eprintln!("skipping engine test: set ZARYA_TEST_PACK to a voice pack directory");
+    None
+}
+
+fn engine() -> Option<SynthEngine> {
+    let dir = pack_dir()?;
+    Some(SynthEngine::open(&dir).expect("open pack"))
+}
+
+#[test]
+fn pack_metadata_and_smoke() {
+    let Some(eng) = engine() else {
+        return;
+    };
+    assert_eq!(eng.voice_name(), "sonya");
+    assert_eq!(eng.sample_rate(), 22050);
+    assert!(!eng.version().is_empty());
+    let p = SynthParams::default();
+    let pcm = eng.synthesize_vec("Привет", &p).unwrap();
+    assert!(pcm.len() > 12000 && pcm.len() < 18000, "len {}", pcm.len());
+    let peak = pcm.iter().map(|&x| (x as i32).abs()).max().unwrap();
+    assert!(peak > 4000 && peak < 32767, "peak {peak}");
+    assert_eq!(eng.synthesize_vec("   ...", &p).unwrap().len(), 0);
+}
+
+#[test]
+fn streaming_matches_vec_and_chunks() {
+    let Some(eng) = engine() else {
+        return;
+    };
+    let text = "Сегодня хорошая погода, и мы пойдём гулять в парк после работы.";
+    let mut p = SynthParams::default();
+    p.chunk_samples = 128;
+    let full = eng.synthesize_vec(text, &p).unwrap();
+    let mut parts: Vec<i16> = Vec::new();
+    let mut sizes = Vec::new();
+    let t0 = Instant::now();
+    let mut first_ms = None;
+    eng.synthesize_with(text, &p, None, |c| {
+        if first_ms.is_none() {
+            first_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        sizes.push(c.len());
+        parts.extend_from_slice(c);
+        true
+    })
+    .unwrap();
+    assert_eq!(full, parts);
+    assert!(sizes.len() > 20, "callbacks {}", sizes.len());
+    assert!(sizes.iter().take(sizes.len() - 1).all(|&n| n == 128));
+    assert!(sizes.last().copied().unwrap_or(0) <= 128);
+    let first = first_ms.unwrap();
+    assert!(first < 50.0, "first callback {first:.2} ms");
+}
+
+#[test]
+fn callback_and_concurrent_cancel() {
+    let Some(eng) = engine() else {
+        return;
+    };
+    let text = "Пожалуйста, повторите ещё раз. Сегодня хорошая погода, и мы пойдём гулять в парк после работы.";
+    let mut p = SynthParams::default();
+    p.chunk_samples = 256;
+
+    let mut calls = 0usize;
+    let err = eng
+        .synthesize_with(text, &p, None, |_| {
+            calls += 1;
+            false
+        })
+        .unwrap_err();
+    assert!(matches!(err, SynthError::Cancelled));
+    assert_eq!(calls, 1);
+
+    let flag = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel::<()>();
+    let result = std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            eng.synthesize_with(text, &p, Some(&flag), |_| {
+                let _ = tx.send(());
+                true
+            })
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("first callback");
+        flag.store(true, Ordering::Relaxed);
+        h.join().unwrap()
+    });
+    assert!(matches!(result, Err(SynthError::Cancelled)));
+}
+
+#[test]
+fn parallel_matches_sequential() {
+    let Some(eng) = engine() else {
+        return;
+    };
+    let text = "Привет. Как дела? Ты сегодня придёшь домой? Где находится метро?";
+    let p = SynthParams {
+        jobs: 1,
+        ..SynthParams::default()
+    };
+    let seq = eng.synthesize_vec(text, &p).unwrap();
+    let par = eng
+        .synthesize_parallel(
+            text,
+            &SynthParams {
+                jobs: 4,
+                ..p.clone()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        seq.len(),
+        par.len(),
+        "sequential {} vs parallel {}",
+        seq.len(),
+        par.len()
+    );
+    if let Some(i) = seq.iter().zip(par.iter()).position(|(a, b)| a != b) {
+        panic!(
+            "first parallel mismatch at sample {i}: {} vs {}",
+            seq[i], par[i]
+        );
+    }
+}
+
+#[test]
+fn params_rate_pitch_volume_and_dictionary() {
+    let Some(eng) = engine() else {
+        return;
+    };
+    let base = SynthParams::default();
+    let a = eng.synthesize_vec("Привет", &base).unwrap();
+
+    let fast = eng
+        .synthesize_vec(
+            "Привет",
+            &SynthParams {
+                rate: 1.5,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+    let slow = eng
+        .synthesize_vec(
+            "Привет",
+            &SynthParams {
+                rate: 0.7,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+    assert!(fast.len() < a.len() && slow.len() > a.len());
+
+    let loud = eng
+        .synthesize_vec(
+            "Привет",
+            &SynthParams {
+                volume: 2.0,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+    let rms =
+        |v: &[i16]| (v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
+    let ratio = rms(&loud) / rms(&a).max(1.0);
+    assert!(ratio > 1.7 && ratio < 2.2, "volume ratio {ratio}");
+    let quiet = eng
+        .synthesize_vec(
+            "Привет",
+            &SynthParams {
+                volume: 0.0,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+    assert!(quiet.iter().all(|&x| x == 0));
+
+    let boosted = eng
+        .synthesize_vec(
+            "Привет",
+            &SynthParams {
+                pitch: 1.4,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+    assert_ne!(boosted, a);
+    let toned = eng
+        .synthesize_vec(
+            "Привет",
+            &SynthParams {
+                tone: 0.7,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+    assert_ne!(toned, a);
+
+    let dir = std::env::temp_dir().join(format!("zarya-eng-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dp = dir.join("ru_stress.tsv");
+    std::fs::write(&dp, "мама\t2\n").unwrap();
+    let d1 = eng
+        .synthesize_vec(
+            "мама",
+            &SynthParams {
+                dict_path: Some(dp.display().to_string()),
+                ..base.clone()
+            },
+        )
+        .unwrap();
+    let d0 = eng.synthesize_vec("мама", &base).unwrap();
+    assert_ne!(d0, d1);
+    let bad = dir.join("bad.tsv");
+    std::fs::write(&bad, "[stress]\nслово\tне число\n").unwrap();
+    let err = eng.synthesize_vec(
+        "слово",
+        &SynthParams {
+            dict_path: Some(bad.display().to_string()),
+            ..base.clone()
+        },
+    );
+    assert!(err.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

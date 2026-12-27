@@ -1,0 +1,881 @@
+//! Zarya streaming Russian speech synthesis engine.
+//!
+//! Pipeline: text normalization / G2P -> per-phrase unit selection -> corpus
+//! slice assembly (phase-aligned joins) -> word-level TD-PSOLA prosody ->
+//! tone/gain -> chunked callback streaming with cancellation. Long texts can
+//! also be synthesized sentence-parallel.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::g2p::{self, Dictionary};
+use crate::psola::{self, JoinScratch, PsolaScratch};
+use crate::selector::{self, SelectScratch};
+use crate::unitdb::UnitDb;
+
+pub const SAMPLE_RATE: u32 = 22050;
+const JOIN_TAIL_KEEP: usize = 640;
+const SENTENCE_GAP_MS: u32 = 650;
+
+#[derive(Clone, Debug)]
+pub struct SynthParams {
+    pub voice: String,
+    pub dict_path: Option<String>,
+    pub rate: f32,
+    pub pitch: f32,
+    pub tone: f32,
+    pub volume: f32,
+    pub chunk_samples: usize,
+    pub jobs: usize,
+}
+
+impl Default for SynthParams {
+    fn default() -> Self {
+        Self {
+            voice: String::new(),
+            dict_path: None,
+            rate: 1.0,
+            pitch: 1.0,
+            tone: 0.0,
+            volume: 1.0,
+            chunk_samples: 512,
+            jobs: 1,
+        }
+    }
+}
+
+impl SynthParams {
+    pub fn low_latency() -> Self {
+        let mut p = Self::default();
+        p.chunk_samples = 256;
+        p
+    }
+    fn normalized(&self) -> Self {
+        fn finite_pos(v: f32, d: f32) -> f32 {
+            if v.is_finite() && v > 0.0 {
+                v
+            } else {
+                d
+            }
+        }
+        let mut p = self.clone();
+        p.rate = finite_pos(p.rate, 1.0).clamp(0.4, 4.0);
+        p.pitch = finite_pos(p.pitch, 1.0).clamp(0.5, 2.0);
+        p.tone = if p.tone.is_finite() {
+            p.tone.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        p.volume = if p.volume.is_finite() {
+            p.volume.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        p.chunk_samples = if p.chunk_samples == 0 {
+            4096
+        } else {
+            p.chunk_samples.clamp(64, 65536)
+        };
+        p.jobs = p.jobs.max(1);
+        p
+    }
+}
+
+#[derive(Debug)]
+pub enum SynthError {
+    Cancelled,
+    Io(String),
+    Synth(String),
+}
+
+impl std::fmt::Display for SynthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SynthError::Cancelled => write!(f, "cancelled"),
+            SynthError::Io(s) => write!(f, "io error: {s}"),
+            SynthError::Synth(s) => write!(f, "synthesis error: {s}"),
+        }
+    }
+}
+impl std::error::Error for SynthError {}
+
+pub struct VoicePack {
+    pub dir: PathBuf,
+    pub name: String,
+    pub language: String,
+    pub sample_rate: u32,
+    pub version: String,
+    pub unitdb: UnitDb,
+    samples: File,
+}
+
+impl VoicePack {
+    fn open(dir: &Path) -> Result<Self, SynthError> {
+        let meta_path = dir.join("meta.tsv");
+        let meta_text = std::fs::read_to_string(&meta_path)
+            .map_err(|e| SynthError::Io(format!("read {}: {e}", meta_path.display())))?;
+        let mut name = String::new();
+        let mut language = "ru".to_string();
+        let mut sample_rate = SAMPLE_RATE;
+        let mut version = "0.1.0".to_string();
+        for line in meta_text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut it = line.splitn(2, '\t');
+            let k = it.next().unwrap_or("").trim();
+            let v = it.next().unwrap_or("").trim();
+            match k {
+                "name" => name = v.to_string(),
+                "language" => language = v.to_string(),
+                "sample_rate" => {
+                    sample_rate = v.parse::<u32>().map_err(|_| {
+                        SynthError::Synth(format!("invalid sample_rate in meta.tsv: {v}"))
+                    })?;
+                }
+                "version" => version = v.to_string(),
+                _ => {}
+            }
+        }
+        if name.is_empty() {
+            name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sonya")
+                .to_string();
+        }
+        if sample_rate < 8000 || sample_rate > 96000 {
+            return Err(SynthError::Synth(format!(
+                "unsupported sample rate {sample_rate}"
+            )));
+        }
+        let unitdb_path = dir.join("unitdb.dat");
+        let unitdb = UnitDb::load(&unitdb_path).map_err(|e| SynthError::Io(e))?;
+        let samples_path = dir.join("samples.pcm");
+        let samples = File::open(&samples_path)
+            .map_err(|e| SynthError::Io(format!("open {}: {e}", samples_path.display())))?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            name,
+            language,
+            sample_rate,
+            version,
+            unitdb,
+            samples,
+        })
+    }
+
+    #[cfg(unix)]
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), SynthError> {
+        use std::os::unix::fs::FileExt;
+        let mut done = 0usize;
+        while done < dst.len() {
+            let n = self
+                .samples
+                .read_at(&mut dst[done..], offset + done as u64)
+                .map_err(|e| SynthError::Io(format!("corpus read: {e}")))?;
+            if n == 0 {
+                return Err(SynthError::Io("corpus read past end of samples.pcm".into()));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn read_at(&self, _offset: u64, _dst: &mut [u8]) -> Result<(), SynthError> {
+        Err(SynthError::Io("only Unix pread supported".into()))
+    }
+
+    fn fill_unit(
+        &self,
+        cid: u32,
+        pcm: &mut Vec<i16>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), SynthError> {
+        let rec = self.unitdb.rec(cid);
+        let sr = self.sample_rate as u64;
+        let s0 = (rec.start as u64 * sr + 5000) / 10000;
+        let s1 = ((rec.start as u64 + rec.dur as u64) * sr + 5000) / 10000;
+        let n = s1.saturating_sub(s0) as usize;
+        pcm.clear();
+        pcm.resize(n, 0);
+        if n == 0 {
+            return Ok(());
+        }
+        let nb = n * 2;
+        bytes.resize(nb, 0);
+        self.read_at(s0 * 2, &mut bytes[..nb])?;
+        for i in 0..n {
+            pcm[i] = i16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]);
+        }
+        Ok(())
+    }
+}
+
+pub struct SynthEngine {
+    pub pack: VoicePack,
+    dict: Dictionary,
+}
+
+impl SynthEngine {
+    pub fn open(pack_dir: &Path) -> Result<Self, SynthError> {
+        let pack = VoicePack::open(pack_dir)?;
+        let mut dict = g2p::builtin_dictionary();
+        if let Ok(dir) = std::env::var("ZARYA_DICT_DIR") {
+            if !dir.is_empty() {
+                let p = PathBuf::from(&dir);
+                if p.exists() {
+                    dict.load_file(&p).map_err(SynthError::Synth)?;
+                    dict.rebuild_stress_model();
+                }
+            }
+        }
+        Ok(Self { pack, dict })
+    }
+
+    pub fn open_default() -> Result<Self, SynthError> {
+        let candidates: Vec<PathBuf> = if let Ok(v) = std::env::var("ZARYA_VOICE_DIR") {
+            vec![PathBuf::from(v)]
+        } else if let Ok(v) = std::env::var("VOICEGO_VOICES_DIR") {
+            vec![
+                PathBuf::from(&v).join("zarya"),
+                PathBuf::from(&v).join("sonya"),
+            ]
+        } else {
+            let xdg = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
+                format!(
+                    "{}/.local/share",
+                    std::env::var("HOME").unwrap_or_else(|_| ".".into())
+                )
+            });
+            vec![
+                PathBuf::from(&xdg).join("voicego/voices/zarya"),
+                PathBuf::from("voices/sonya"),
+                PathBuf::from("sonya_pack"),
+            ]
+        };
+        for c in candidates {
+            if c.join("meta.tsv").is_file() {
+                return Self::open(&c);
+            }
+        }
+        Err(SynthError::Io(
+            "no Zarya voice pack found (set ZARYA_VOICE_DIR)".into(),
+        ))
+    }
+
+    pub fn voice_name(&self) -> &str {
+        &self.pack.name
+    }
+    pub fn sample_rate(&self) -> u32 {
+        self.pack.sample_rate
+    }
+    pub fn version(&self) -> &str {
+        &self.pack.version
+    }
+
+    fn load_optional_dict(&self, params: &SynthParams) -> Result<Option<Dictionary>, SynthError> {
+        let Some(dp) = params.dict_path.as_deref() else {
+            return Ok(None);
+        };
+        if dp.is_empty() || !Path::new(dp).exists() {
+            return Ok(None);
+        }
+        let mut d = self.dict.clone();
+        d.load_file(Path::new(dp)).map_err(SynthError::Synth)?;
+        d.rebuild_stress_model();
+        Ok(Some(d))
+    }
+
+    /// Synthesize with a streaming PCM callback. Callback returns false to
+    /// cancel; a concurrent cancellation flag (`cancel`) is checked frequently.
+    pub fn synthesize_with<F>(
+        &self,
+        text: &str,
+        params: &SynthParams,
+        cancel: Option<&AtomicBool>,
+        mut cb: F,
+    ) -> Result<(), SynthError>
+    where
+        F: FnMut(&[i16]) -> bool,
+    {
+        let params = params.normalized();
+        let owned = self.load_optional_dict(&params)?;
+        let dict: &Dictionary = owned.as_ref().unwrap_or(&self.dict);
+        let phrases = parse_phrases(text, dict);
+        if phrases.is_empty() {
+            return Ok(());
+        }
+        let mut sc = Scratch::default();
+        let mut sink = Sink::new(params.chunk_samples, cancel, &mut cb);
+        self.run_phrases(&phrases, &params, &mut sc, &mut sink)?;
+        sink.finish()
+    }
+
+    pub fn synthesize_vec(&self, text: &str, params: &SynthParams) -> Result<Vec<i16>, SynthError> {
+        let mut out = Vec::new();
+        self.synthesize_with(text, params, None, |chunk| {
+            out.extend_from_slice(chunk);
+            true
+        })?;
+        Ok(out)
+    }
+
+    pub fn synthesize_parallel(
+        &self,
+        text: &str,
+        params: &SynthParams,
+    ) -> Result<Vec<i16>, SynthError> {
+        let params = params.normalized();
+        if params.jobs <= 1 {
+            return self.synthesize_vec(text, &params);
+        }
+        let owned = self.load_optional_dict(&params)?;
+        let dict: &Dictionary = owned.as_ref().unwrap_or(&self.dict);
+        let phrases = parse_phrases(text, dict);
+        if phrases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let nseg = phrases.iter().map(|p| p.seg).max().unwrap_or(0) + 1;
+        if nseg <= 1 && params.jobs <= 1 {
+            return self.synthesize_vec(text, &params);
+        }
+        let mut groups: Vec<Vec<usize>> = vec![Vec::new(); nseg];
+        for (i, p) in phrases.iter().enumerate() {
+            groups[p.seg].push(i);
+        }
+        let results: Vec<Mutex<Option<Result<(Vec<i16>, usize, usize), SynthError>>>> =
+            (0..nseg).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let jobs = params.jobs.min(nseg);
+        std::thread::scope(|scope| {
+            for _ in 0..jobs {
+                scope.spawn(|| loop {
+                    let si = next.fetch_add(1, Ordering::Relaxed);
+                    if si >= nseg {
+                        break;
+                    }
+                    if groups[si].is_empty() {
+                        *results[si].lock().unwrap() = Some(Ok((Vec::new(), 0, 0)));
+                        continue;
+                    }
+                    let sub: Vec<Phrase> = groups[si].iter().map(|&i| phrases[i].clone()).collect();
+                    let mut sc = Scratch::default();
+                    let mut seg_out: Vec<i16> = Vec::new();
+                    let lead_len = self.boundary_len(&sub[0], true);
+                    let seg_res = {
+                        let mut collect = |c: &[i16]| {
+                            seg_out.extend_from_slice(c);
+                            true
+                        };
+                        let mut sink =
+                            Sink::new(params.chunk_samples.max(4096), None, &mut collect);
+                        match self.run_phrases(&sub, &params, &mut sc, &mut sink) {
+                            Ok(trail_len) => sink.finish().map(|_| (seg_out, trail_len, lead_len)),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    *results[si].lock().unwrap() = Some(seg_res);
+                });
+            }
+        });
+        let sr = self.pack.sample_rate as f64;
+        let gap_samples =
+            (SENTENCE_GAP_MS as f64 * sr / 1000.0 / params.rate as f64).round() as usize;
+        let mut out = Vec::new();
+        let mut segments: Vec<Option<(Vec<i16>, usize, usize)>> = Vec::with_capacity(nseg);
+        for slot in &results {
+            match slot.lock().unwrap().take() {
+                Some(Ok(v)) => segments.push(Some(v)),
+                Some(Err(e)) => return Err(e),
+                None => segments.push(None),
+            }
+        }
+        for i in 0..nseg {
+            let (seg, trail_len, _lead_len) = segments[i].take().unwrap_or((Vec::new(), 0, 0));
+            out.extend_from_slice(&seg);
+            if i + 1 < nseg {
+                let next_lead = segments[i + 1].as_ref().map(|x| x.2).unwrap_or(0);
+                let sil = gap_samples
+                    .saturating_sub(trail_len)
+                    .saturating_sub(next_lead);
+                out.extend(std::iter::repeat(0i16).take(sil));
+            }
+        }
+        Ok(out)
+    }
+
+    fn run_phrases<F>(
+        &self,
+        phrases: &[Phrase],
+        params: &SynthParams,
+        sc: &mut Scratch,
+        sink: &mut Sink<'_, F>,
+    ) -> Result<usize, SynthError>
+    where
+        F: FnMut(&[i16]) -> bool,
+    {
+        let mut last_trail = 0usize;
+        for (pi, ph) in phrases.iter().enumerate() {
+            sink.check_cancel()?;
+            let seg_start = pi == 0 || phrases[pi - 1].is_seg_end || phrases[pi - 1].seg != ph.seg;
+            let emit_lead = seg_start;
+            let trail_len = self.run_phrase(ph, params, sc, sink, emit_lead)?;
+            last_trail = trail_len;
+            if pi + 1 < phrases.len() {
+                let next = &phrases[pi + 1];
+                let sr = self.pack.sample_rate as f64;
+                let silence = if ph.is_seg_end {
+                    let gap = (SENTENCE_GAP_MS as f64 * sr / 1000.0 / params.rate as f64).round()
+                        as usize;
+                    let lead = self.boundary_len(next, true);
+                    gap.saturating_sub(trail_len).saturating_sub(lead)
+                } else {
+                    let gap_ms = ph.pause_ms.unwrap_or(0);
+                    let gap = (gap_ms as f64 * sr / 1000.0 / params.rate as f64).round() as usize;
+                    gap.saturating_sub(trail_len)
+                };
+                sink.push_silence(silence)?;
+            }
+        }
+        Ok(last_trail)
+    }
+
+    fn run_phrase<F>(
+        &self,
+        ph: &Phrase,
+        params: &SynthParams,
+        sc: &mut Scratch,
+        sink: &mut Sink<'_, F>,
+        emit_lead: bool,
+    ) -> Result<usize, SynthError>
+    where
+        F: FnMut(&[i16]) -> bool,
+    {
+        let sr = self.pack.sample_rate;
+        if ph.chars.is_empty() {
+            return Ok(0);
+        }
+        let cancel = sink.cancel;
+        let u = &self.pack.unitdb;
+        let mut raw = Vec::with_capacity(ph.chars.len() + 2);
+        raw.push(b'#');
+        for &c in &ph.chars {
+            raw.push(if c.is_ascii() { c as u8 } else { b'?' });
+        }
+        raw.push(b'#');
+        let mut phrase = std::mem::take(&mut sc.group);
+        phrase.clear();
+        let mut spans: Vec<PhoneSpan> = Vec::with_capacity(ph.chars.len());
+        if emit_lead {
+            if let Some(c) = cancel {
+                if c.load(Ordering::Relaxed) {
+                    sc.group = phrase;
+                    return Err(SynthError::Cancelled);
+                }
+            }
+            self.append_boundary(&raw, true, &mut phrase, sc)?;
+        }
+        let n = ph.chars.len();
+        for pi in 0..n {
+            if let Some(c) = cancel {
+                if c.load(Ordering::Relaxed) {
+                    sc.group = phrase;
+                    return Err(SynthError::Cancelled);
+                }
+            }
+            let ri = pi + 1;
+            let cur = raw[ri];
+            let left = raw[ri - 1];
+            let right = raw[ri + 1];
+            u.lookup_into(cur, left, right, true, &mut sc.left_ids);
+            u.lookup_into(cur, left, right, false, &mut sc.right_ids);
+            let start = phrase.len();
+            if sc.left_ids.is_empty() || sc.right_ids.is_empty() {
+                let cands = if !sc.left_ids.is_empty() {
+                    &sc.left_ids
+                } else {
+                    &sc.right_ids
+                };
+                if let Some(&cid) = cands.first() {
+                    self.pack
+                        .fill_unit(cid, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+                    psola::join_segment(&mut phrase, &sc.unit_pcm, sr, false, &mut sc.join);
+                }
+            } else {
+                let word_start = pi == 0 || ph.ends.get(pi - 1).copied().unwrap_or(false);
+                let word_end = ph.ends.get(pi).copied().unwrap_or(false);
+                let tgt = selector::target_ticks_ctx(
+                    cur as char,
+                    left as char,
+                    right as char,
+                    word_start,
+                    word_end,
+                ) / params.rate as f64;
+                if let Some(choice) = selector::select_half_pair(
+                    u,
+                    &sc.left_ids,
+                    &sc.right_ids,
+                    tgt,
+                    0.06,
+                    0.55,
+                    0.04,
+                    &mut sc.sel,
+                ) {
+                    self.pack
+                        .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+                    psola::join_segment(&mut phrase, &sc.unit_pcm, sr, false, &mut sc.join);
+                    self.pack
+                        .fill_unit(choice.cid_r, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+                    psola::join_segment(&mut phrase, &sc.unit_pcm, sr, choice.paired, &mut sc.join);
+                }
+            }
+            let stressed = selector::is_stressed_vowel_raw(cur as char);
+            spans.push(PhoneSpan {
+                start,
+                end: phrase.len(),
+                stressed,
+            });
+        }
+        let trail_start = phrase.len();
+        self.append_boundary(&raw, false, &mut phrase, sc)?;
+        let trail_len = phrase.len() - trail_start;
+        let speech_start = spans.first().map(|s| s.start).unwrap_or(0);
+        let speech_end = spans.last().map(|s| s.end).unwrap_or(phrase.len());
+        let speech_len = speech_end.saturating_sub(speech_start).max(1);
+        if std::env::var_os("ZARYA_DEBUG").is_some() {
+            eprintln!(
+                "phrase len={} speech={}..{} q={} spans={:?}",
+                phrase.len(),
+                speech_start,
+                speech_end,
+                ph.question,
+                spans
+                    .iter()
+                    .map(|s| (s.start, s.end, s.stressed))
+                    .collect::<Vec<_>>()
+            );
+        }
+        sc.group = phrase;
+        if std::env::var_os("ZARYA_NO_PSOLA").is_some() {
+            sc.group_shape.clear();
+            sc.group_shape.extend_from_slice(&sc.group);
+        } else {
+            psola::apply_pitch_contour_abs_into(
+                &sc.group,
+                sr,
+                |t_sec, base_f0| {
+                    let sample = t_sec * sr as f64;
+                    pitch_target(
+                        sample,
+                        speech_start as f64,
+                        speech_len as f64,
+                        base_f0,
+                        ph,
+                        &spans,
+                        params,
+                    )
+                },
+                &mut sc.psola,
+                &mut sc.group_shape,
+            );
+        }
+        apply_fx(&mut sc.group_shape, params);
+        if let Some(c) = cancel {
+            if c.load(Ordering::Relaxed) {
+                return Err(SynthError::Cancelled);
+            }
+        }
+        sink.push_audio_direct(&sc.group_shape)?;
+        Ok(trail_len)
+    }
+
+    fn boundary_cid(&self, raw: &[u8], at_start: bool) -> Option<u32> {
+        let u = &self.pack.unitdb;
+        let cur = b'#';
+        if at_start {
+            let right_ph = raw.get(1).copied().unwrap_or(0);
+            let r = u.lookup(cur, 0, right_ph, true);
+            if let Some(&c) = r.first() {
+                Some(c)
+            } else {
+                u.lookup(cur, 0, right_ph, false).first().copied()
+            }
+        } else {
+            let left_ph = raw.get(raw.len().saturating_sub(2)).copied().unwrap_or(0);
+            let l = u.lookup(cur, left_ph, 0, false);
+            if let Some(&c) = l.first() {
+                Some(c)
+            } else {
+                u.lookup(cur, left_ph, 0, true).first().copied()
+            }
+        }
+    }
+
+    fn boundary_len(&self, ph: &Phrase, at_start: bool) -> usize {
+        if ph.chars.is_empty() {
+            return 0;
+        }
+        let mut raw = Vec::with_capacity(ph.chars.len() + 2);
+        raw.push(b'#');
+        for &c in &ph.chars {
+            raw.push(if c.is_ascii() { c as u8 } else { b'?' });
+        }
+        raw.push(b'#');
+        let Some(cid) = self.boundary_cid(&raw, at_start) else {
+            return 0;
+        };
+        let rec = self.pack.unitdb.rec(cid);
+        let sr = self.pack.sample_rate as u64;
+        let s0 = (rec.start as u64 * sr + 5000) / 10000;
+        let s1 = ((rec.start as u64 + rec.dur as u64) * sr + 5000) / 10000;
+        s1.saturating_sub(s0) as usize
+    }
+
+    fn append_boundary(
+        &self,
+        raw: &[u8],
+        at_start: bool,
+        buf: &mut Vec<i16>,
+        sc: &mut Scratch,
+    ) -> Result<(), SynthError> {
+        if let Some(cid) = self.boundary_cid(raw, at_start) {
+            self.pack
+                .fill_unit(cid, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+            psola::join_segment(
+                buf,
+                &sc.unit_pcm,
+                self.pack.sample_rate,
+                false,
+                &mut sc.join,
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Phrase {
+    chars: Vec<char>,
+    ends: Vec<bool>,
+    pause_ms: Option<u32>,
+    is_seg_end: bool,
+    question: bool,
+    exclaim: bool,
+    seg: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PhoneSpan {
+    start: usize,
+    end: usize,
+    stressed: bool,
+}
+
+#[derive(Default)]
+struct Scratch {
+    unit_pcm: Vec<i16>,
+    unit_bytes: Vec<u8>,
+    group: Vec<i16>,
+    group_shape: Vec<i16>,
+    left_ids: Vec<u32>,
+    right_ids: Vec<u32>,
+    join: JoinScratch,
+    psola: PsolaScratch,
+    sel: SelectScratch,
+}
+
+struct Sink<'a, F: FnMut(&[i16]) -> bool> {
+    buf: Vec<i16>,
+    emit_pos: usize,
+    chunk: usize,
+    cancel: Option<&'a AtomicBool>,
+    cb: &'a mut F,
+    pub total_emitted: usize,
+}
+
+impl<'a, F: FnMut(&[i16]) -> bool> Sink<'a, F> {
+    fn new(chunk: usize, cancel: Option<&'a AtomicBool>, cb: &'a mut F) -> Self {
+        Self {
+            buf: Vec::new(),
+            emit_pos: 0,
+            chunk: chunk.max(64),
+            cancel,
+            cb,
+            total_emitted: 0,
+        }
+    }
+    #[inline]
+    fn check_cancel(&self) -> Result<(), SynthError> {
+        if let Some(c) = self.cancel {
+            if c.load(Ordering::Relaxed) {
+                return Err(SynthError::Cancelled);
+            }
+        }
+        Ok(())
+    }
+    fn flush_ready(&mut self) -> Result<(), SynthError> {
+        loop {
+            self.check_cancel()?;
+            let limit = self.buf.len().saturating_sub(JOIN_TAIL_KEEP);
+            if limit < self.emit_pos + self.chunk {
+                break;
+            }
+            let end = self.emit_pos + self.chunk;
+            if !(self.cb)(&self.buf[self.emit_pos..end]) {
+                return Err(SynthError::Cancelled);
+            }
+            self.emit_pos = end;
+            self.total_emitted += self.chunk;
+        }
+        if self.emit_pos > 16384 {
+            self.buf.drain(..self.emit_pos);
+            self.emit_pos = 0;
+        }
+        Ok(())
+    }
+    fn push_audio_direct(&mut self, audio: &[i16]) -> Result<(), SynthError> {
+        if !audio.is_empty() {
+            self.buf.extend_from_slice(audio);
+        }
+        self.flush_ready()
+    }
+    fn push_silence(&mut self, n: usize) -> Result<(), SynthError> {
+        if n > 0 {
+            self.buf.extend(std::iter::repeat(0i16).take(n));
+        }
+        self.flush_ready()
+    }
+    fn finish(&mut self) -> Result<(), SynthError> {
+        while self.emit_pos < self.buf.len() {
+            self.check_cancel()?;
+            let n = (self.buf.len() - self.emit_pos).min(self.chunk);
+            let end = self.emit_pos + n;
+            if !(self.cb)(&self.buf[self.emit_pos..end]) {
+                return Err(SynthError::Cancelled);
+            }
+            self.emit_pos = end;
+            self.total_emitted += n;
+        }
+        self.buf.clear();
+        self.emit_pos = 0;
+        Ok(())
+    }
+}
+
+fn apply_fx(buf: &mut [i16], params: &SynthParams) {
+    psola::apply_tone_gain(buf, params.volume, params.tone);
+}
+
+fn piecewise(pts: &[(f32, f32)], x: f32) -> f32 {
+    if x <= pts[0].0 {
+        return pts[0].1;
+    }
+    for w in pts.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if x <= x1 {
+            let t = (x - x0) / (x1 - x0).max(1e-6);
+            return y0 + (y1 - y0) * t;
+        }
+    }
+    pts[pts.len() - 1].1
+}
+
+fn pitch_target(
+    sample: f64,
+    speech_start: f64,
+    speech_len: f64,
+    base_f0: f32,
+    ph: &Phrase,
+    spans: &[PhoneSpan],
+    params: &SynthParams,
+) -> f32 {
+    let pos = ((sample - speech_start) / speech_len.max(1.0)).clamp(0.0, 1.0) as f32;
+    let shape = if ph.question {
+        let pts = [
+            (0.0f32, 0.99f32),
+            (0.35, 0.96),
+            (0.55, 1.17),
+            (0.72, 1.03),
+            (1.0, 1.32),
+        ];
+        piecewise(&pts, pos)
+    } else if ph.exclaim {
+        1.24 - 0.36 * pos
+    } else {
+        1.15 - 0.29 * pos
+    };
+    let mut bump = 0.0f32;
+    let s = sample as usize;
+    for sp in spans {
+        if sp.stressed && s >= sp.start && s < sp.end && sp.end > sp.start {
+            let frac = (s - sp.start) as f32 / (sp.end - sp.start).max(1) as f32;
+            bump += 0.05 * (std::f32::consts::PI * frac).sin();
+            break;
+        }
+    }
+    (base_f0 * (shape + bump) * params.pitch).clamp(60.0, 500.0)
+}
+
+fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
+    let segs = g2p::text_to_segments(text, dict);
+    let mut phrases: Vec<Phrase> = Vec::new();
+    for (si, seg) in segs.iter().enumerate() {
+        let mut frags: Vec<(Vec<char>, Vec<bool>, Option<u32>)> = Vec::new();
+        let mut cur_chars: Vec<char> = Vec::new();
+        let mut cur_ends: Vec<bool> = Vec::new();
+        let mut pending_pause: Option<u32> = None;
+        for item in &seg.items {
+            match item {
+                g2p::TargetItem::Phone(tp) => {
+                    if tp.sym != "#" && !tp.sym.is_empty() {
+                        if let Some(c) = tp.sym.chars().next() {
+                            cur_chars.push(c);
+                            cur_ends.push(tp.words_after);
+                        }
+                        pending_pause = None;
+                    }
+                }
+                g2p::TargetItem::PauseMs(ms) => {
+                    if !cur_chars.is_empty() {
+                        frags.push((
+                            std::mem::take(&mut cur_chars),
+                            std::mem::take(&mut cur_ends),
+                            Some(*ms),
+                        ));
+                    } else if let Some(last) = frags.last_mut() {
+                        last.2 = Some(last.2.unwrap_or(0).max(*ms));
+                    }
+                    pending_pause = Some(*ms);
+                }
+            }
+        }
+        if !cur_chars.is_empty() {
+            frags.push((cur_chars, cur_ends, pending_pause.filter(|_| false)));
+        }
+        if frags.is_empty() {
+            continue;
+        }
+        let nf = frags.len();
+        for (fi, (mut chars, ends, pause)) in frags.into_iter().enumerate() {
+            // voicing assimilation across phones in the phrase fragment
+            g2p::apply_voicing_chars(&mut chars);
+            let is_last = fi + 1 == nf;
+            phrases.push(Phrase {
+                chars,
+                ends,
+                pause_ms: pause,
+                is_seg_end: is_last,
+                question: seg.question && is_last,
+                exclaim: seg.exclaim && is_last,
+                seg: si,
+            });
+        }
+    }
+    phrases
+}

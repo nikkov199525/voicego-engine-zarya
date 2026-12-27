@@ -1,0 +1,10 @@
+# Whole-word pronunciation exceptions in the raw phone alphabet (see docs/VOICE_PACK.md).
+# Format: word<TAB>space-separated raw phone symbols; external dictionaries overlay by key.
+что	S t o
+чтобы	S t o b y
+конечно	k ^ n e S n @
+сегодня	C $ v o d N $
+сейчас	C $ j A s
+здравствуйте	z d r a s t v u j t @
+пожалуйста	p ^ Z a l J s t @
+спасибо	s p ^ C i b @

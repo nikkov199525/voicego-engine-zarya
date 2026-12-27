@@ -1,0 +1,275 @@
+# Context-sensitive homograph stress rules.
+# Format: word<TAB>condition<TAB>N
+#   word       lowercase Cyrillic word
+#   condition  "-" (default override), "prev=WORD", "next=WORD", or
+#              "prev=WORD&next=WORD"; condition tokens match the adjacent
+#              lowercase word token (skip punctuation).
+#   N          1-based stressed vowel ordinal.
+# Rules are tried in file order; a matching condition wins over the stress
+# dictionary, whose entry remains the fallback.
+# Examples (user-editable; add your own lexical disambiguation rules):
+
+# замок: за́мок (castle) vs замо́к (lock; dictionary/fallback default)
+замок	prev=дверной	2
+замок	prev=висячий	2
+замок	prev=кодовый	2
+замок	prev=старый	1
+замок	prev=каменный	1
+замок	prev=древний	1
+замок	prev=средневековый	1
+замок	next=на	2
+
+# уже: уже́ (already, default) vs у́же (narrower) in explicit comparisons
+уже	prev=это	2
+уже	next=не	2
+уже	-	2
+
+# мука: му́ка (torment) vs мука́ (flour)
+мука	prev=пшеничная	2
+мука	prev=ржаная	2
+мука	prev=белая	2
+мука	prev=сухая	2
+мука	prev=гречневая	2
+мука	prev=овсяная	2
+мука	prev=картофельная	2
+мука	next=высшего	2
+мука	-	1
+
+# атлас: а́тлас (map collection) vs атла́с (satin)
+атлас	prev=географический	1
+атлас	prev=автомобильный	1
+атлас	next=мира	1
+атлас	next=автомобильных	1
+атлас	prev=шёлковый	2
+атлас	-	2
+
+# орган: о́рган (body/institution) vs орга́н (musical instrument)
+орган	prev=музыкальный	2
+орган	prev=духовой	2
+орган	prev=трубный	2
+орган	next=слуха	1
+орган	next=зрения	1
+орган	prev=исполнительный	1
+орган	prev=законодательный	1
+орган	prev=государственный	1
+орган	-	1
+
+# ирис: и́рис (flower) vs ири́с (toffee)
+ирис	prev=сливочный	2
+ирис	prev=шоколадный	2
+ирис	-	1
+
+# плачу: пла́чу (I cry) vs плачу́ (I pay)
+плачу	next=за	2
+плачу	next=деньги	2
+плачу	next=налог	2
+плачу	next=штраф	2
+плачу	next=по	2
+плачу	-	1
+
+# стрелки: стре́лки (arrows) vs стрелки́ (marksmen)
+стрелки	prev=меткие	2
+стрелки	prev=лучшие	2
+стрелки	-	1
+
+# белки: бе́лки (squirrels) vs белки́ (whites of eyes)
+белки	next=глаз	2
+белки	-	1
+
+# дорогой: дорого́й (dear/expensive) vs доро́гой (by the road)
+дорогой	prev=этой	2
+дорогой	prev=той	2
+дорогой	prev=одной	2
+дорогой	prev=новой	2
+дорогой	next=друг	3
+дорогой	next=гость	3
+дорогой	-	3
+
+# дома: до́ма (at home) vs дома́ (houses, plural)
+дома	prev=эти	2
+дома	prev=новые	2
+дома	prev=красивые	2
+дома	prev=большие	2
+дома	prev=старые	2
+дома	next=строятся	2
+дома	next=и	2
+
+# леса: ле́са (genitive singular) vs леса́ (forests, plural)
+леса	prev=эти	2
+леса	prev=густые	2
+леса	prev=сосновые	2
+леса	next=и	2
+леса	next=поля	2
+
+# голоса: го́лоса (genitive singular) vs голоса́ (voices, plural)
+голоса	prev=эти	3
+голоса	prev=разные	3
+голоса	prev=детские	3
+голоса	prev=человеческие	3
+голоса	prev=их	3
+голоса	next=людей	3
+голоса	next=птиц	3
+
+# города: го́рода (genitive singular) vs города́ (cities, plural)
+города	prev=эти	3
+города	prev=большие	3
+города	prev=новые	3
+города	prev=южные	3
+города	prev=древние	3
+города	next=и	3
+
+# руки: ру́ки (hands, plural; default) vs руки́ (genitive singular)
+руки	prev=мои	1
+руки	prev=твои	1
+руки	prev=свои	1
+руки	prev=его	1
+руки	prev=её	1
+руки	prev=их	1
+руки	prev=наши	1
+руки	prev=ваши	1
+руки	prev=эти	1
+руки	prev=обе	1
+руки	next=вверх	1
+руки	next=прочь	1
+руки	prev=нет	2
+руки	prev=из	2
+руки	prev=до	2
+руки	prev=от	2
+руки	prev=без	2
+руки	prev=для	2
+руки	prev=у	2
+руки	prev=правой	2
+руки	prev=левой	2
+руки	prev=кисть	2
+руки	prev=ладонь	2
+руки	prev=пальцы	2
+
+# ноги: но́ги (legs, plural; default) vs ноги́ (genitive singular)
+ноги	prev=мои	1
+ноги	prev=твои	1
+ноги	prev=свои	1
+ноги	prev=его	1
+ноги	prev=её	1
+ноги	prev=их	1
+ноги	prev=наши	1
+ноги	prev=ваши	1
+ноги	prev=эти	1
+ноги	prev=обе	1
+ноги	next=вверх	1
+ноги	prev=нет	2
+ноги	prev=из	2
+ноги	prev=до	2
+ноги	prev=от	2
+ноги	prev=без	2
+ноги	prev=правой	2
+ноги	prev=левой	2
+ноги	prev=боль	2
+
+# окна: окна́ (genitive singular) vs о́кна (plural)
+окна	prev=эти	1
+окна	prev=все	1
+окна	prev=большие	1
+окна	prev=новые	1
+окна	prev=чистые	1
+окна	next=и	1
+окна	next=двери	1
+
+# стены: стены́ (genitive singular) vs сте́ны (walls, plural)
+стены	prev=эти	1
+стены	prev=новые	1
+стены	prev=белые	1
+стены	prev=голые	1
+стены	prev=старые	1
+стены	next=и	1
+
+# письма: письма́ (genitive singular) vs пи́сьма (letters, plural)
+письма	prev=эти	1
+письма	prev=мои	1
+письма	prev=твои	1
+письма	prev=его	1
+письма	prev=её	1
+письма	prev=их	1
+письма	prev=наши	1
+письма	prev=ваши	1
+письма	next=и	1
+
+# слова: слова́ (words, plural; default) vs сло́ва (genitive singular)
+слова	prev=этого	1
+слова	prev=одного	1
+слова	prev=каждого	1
+слова	prev=нового	1
+слова	prev=последнего	1
+слова	prev=первого	1
+слова	prev=моего	1
+слова	prev=твоего	1
+слова	next=автора	1
+
+# земли: земли́ (genitive singular) vs зе́мли (lands, plural)
+земли	prev=эти	1
+земли	prev=новые	1
+земли	prev=чужие	1
+земли	prev=наши	1
+земли	prev=свои	1
+земли	prev=далёкие	1
+земли	prev=плодородные	1
+
+# воды: воды́ (genitive singular) vs во́ды (waters, plural)
+воды	prev=эти	1
+воды	prev=минеральные	1
+воды	prev=тёплые	1
+воды	prev=чистые	1
+воды	prev=сточные	1
+воды	prev=морские	1
+
+# головы: го́ловы (heads, plural; default) vs головы́ (genitive singular)
+головы	prev=эти	1
+головы	prev=их	1
+головы	prev=седые	1
+головы	prev=умные	1
+головы	prev=горячие	1
+головы	prev=нет	3
+головы	prev=из	3
+головы	prev=с	3
+головы	prev=от	3
+головы	prev=без	3
+головы	prev=для	3
+головы	prev=боль	3
+головы	prev=поворот	3
+головы	prev=области	3
+головы	prev=наклон	3
+
+# страны: стра́ны (countries, plural; default) vs страны́ (genitive singular)
+страны	prev=из	2
+страны	prev=для	2
+страны	prev=этой	2
+страны	prev=нашей	2
+страны	prev=одной	2
+страны	prev=каждой	2
+страны	prev=другой	2
+
+# вечера: ве́чера (genitive singular) vs вечера́ (evenings, plural)
+вечера	prev=эти	3
+вечера	prev=летние	3
+вечера	prev=тёплые	3
+
+# номера: но́мера (genitive singular) vs номера́ (numbers, plural)
+номера	prev=эти	3
+номера	prev=телефонные	3
+номера	prev=новые	3
+номера	next=телефонов	3
+
+# дела: де́ла (genitive singular) vs дела́ (affairs, plural)
+дела	prev=эти	2
+дела	prev=его	2
+дела	prev=её	2
+дела	prev=их	2
+дела	prev=мои	2
+дела	prev=твои	2
+дела	prev=наши	2
+дела	prev=ваши	2
+дела	prev=свои	2
+дела	prev=новые	2
+дела	prev=важные	2
+дела	prev=как	2
+дела	next=идут	2
+дела	next=и	2
