@@ -62,18 +62,20 @@ impl Track {
 fn analyze_periods(x: &[i16], sr: u32, sc: &mut PsolaScratch) -> Track {
     let n = x.len();
     let ds = 4usize;
-    let wn = 256usize;
-    let hop_y = 64usize;
+    let fs = sr as f32 / ds as f32;
+    let wn = (fs * 0.046).round().max(64.0) as usize;
+    let hop_y = (fs * 0.012).round().max(16.0) as usize;
+    let default_period = sr as f32 / 205.0;
     let hop_orig = (hop_y * ds) as f32;
     sc.periods.clear();
     sc.confs.clear();
     sc.centers.clear();
     if n < wn * ds {
         return Track {
-            periods: vec![100.0],
+            periods: vec![default_period],
             confs: vec![0.0],
             centers: vec![0.0],
-            hop_orig: 256.0,
+            hop_orig,
         };
     }
     let yn = n / ds;
@@ -82,10 +84,11 @@ fn analyze_periods(x: &[i16], sr: u32, sc: &mut PsolaScratch) -> Track {
         let p = i * ds;
         y[i] = (x[p] as f32 + x[p + 1] as f32 + x[p + 2] as f32 + x[p + 3] as f32) * 0.25;
     }
-    let fs = sr as f32 / ds as f32;
-    let _ = fs;
-    let lag_min = 14usize;
-    let lag_max = 96usize;
+    let lag_min = (fs / 500.0).floor().max(3.0) as usize;
+    let lag_max = ((fs / 70.0).ceil() as usize).min(wn - 8);
+    let mut coefficients = vec![0.0f32; lag_max + 1];
+    let rms = (y.iter().map(|&v| v * v).sum::<f32>() / yn.max(1) as f32).sqrt();
+    let min_energy = (rms * 0.025).max(4.0).powi(2) * wn as f32;
     let st_max = yn.saturating_sub(wn);
     let mut st = 0usize;
     while st <= st_max {
@@ -100,35 +103,47 @@ fn analyze_periods(x: &[i16], sr: u32, sc: &mut PsolaScratch) -> Track {
             e0 += v * v;
         }
         let center = ((st + wn / 2) * ds) as f32;
-        if e0 < 1.0 {
-            sc.periods.push(100.0);
+        if e0 < min_energy {
+            sc.periods.push(default_period);
             sc.confs.push(0.0);
             sc.centers.push(center);
         } else {
-            let mut best_lag = lag_min;
-            let mut best_c = -1f32;
-            for lag in lag_min..=lag_max.min(wn - 8) {
+            for lag in lag_min..=lag_max {
                 let mut c = 0f32;
+                let mut left_energy = 0.0f32;
+                let mut right_energy = 0.0f32;
                 for i in 0..(wn - lag) {
-                    c += (y[st + i] - mean) * (y[st + i + lag] - mean);
+                    let a = y[st + i] - mean;
+                    let b = y[st + i + lag] - mean;
+                    c += a * b;
+                    left_energy += a * a;
+                    right_energy += b * b;
                 }
-                c /= e0;
-                if c > best_c {
-                    best_c = c;
-                    best_lag = lag;
-                }
+                coefficients[lag] = c / (left_energy * right_energy + 1.0).sqrt();
             }
+            let peaks = (lag_min + 1..lag_max).filter(|&lag| {
+                coefficients[lag] >= coefficients[lag - 1]
+                    && coefficients[lag] > coefficients[lag + 1]
+            });
+            let max_peak = peaks
+                .clone()
+                .map(|lag| coefficients[lag])
+                .fold(0.0, f32::max);
+            let best_lag = peaks
+                .clone()
+                .find(|&lag| coefficients[lag] >= 0.9 * max_peak && coefficients[lag] >= 0.48);
+            let Some(best_lag) = best_lag else {
+                sc.periods.push(default_period);
+                sc.confs.push(0.0);
+                sc.centers.push(center);
+                st += hop_y;
+                continue;
+            };
+            let best_c = coefficients[best_lag];
             let mut period = (best_lag * ds) as f32;
-            if best_lag > lag_min && best_lag + 1 <= lag_max.min(wn - 8) {
-                let ac = |lag: usize| -> f32 {
-                    let mut c = 0f32;
-                    for i in 0..(wn - lag) {
-                        c += (y[st + i] - mean) * (y[st + i + lag] - mean);
-                    }
-                    c / e0
-                };
-                let ym = ac(best_lag - 1);
-                let yp = ac(best_lag + 1);
+            if best_lag > lag_min && best_lag < lag_max {
+                let ym = coefficients[best_lag - 1];
+                let yp = coefficients[best_lag + 1];
                 let den = ym - 2.0 * best_c + yp;
                 let delta = if den.abs() > 1e-9 {
                     0.5 * (ym - yp) / den
@@ -136,7 +151,7 @@ fn analyze_periods(x: &[i16], sr: u32, sc: &mut PsolaScratch) -> Track {
                     0.0
                 };
                 let d = delta.clamp(-0.5, 0.5);
-                period = ((best_lag as f32 + d) * ds as f32).clamp(30.0, 400.0);
+                period = (best_lag as f32 + d) * ds as f32;
             }
             sc.periods.push(period);
             sc.confs.push(best_c.max(0.0).min(1.0));
@@ -146,7 +161,7 @@ fn analyze_periods(x: &[i16], sr: u32, sc: &mut PsolaScratch) -> Track {
     }
     // Fill unvoiced frames with nearest voiced period and smooth confidence.
     let nf = sc.periods.len();
-    let mut last_voiced = 100.0f32;
+    let mut last_voiced = default_period;
     for i in 0..nf {
         if sc.confs[i] > 0.30 {
             last_voiced = sc.periods[i];
@@ -214,15 +229,15 @@ fn hann_weights(len: usize, out: &mut Vec<f32>) {
 
 /// Estimate a single dominant period (samples) in a short waveform slice.
 pub fn estimate_period(slice: &[i16], sr: u32) -> f32 {
-    let _ = sr;
     let n = slice.len();
-    if n < 80 {
-        return 80.0;
+    let default = sr as f32 / 205.0;
+    if n < (sr as usize / 275).max(16) {
+        return default;
     }
-    let lag_min = 40usize;
-    let lag_max = 180usize.min(n - 8);
+    let lag_min = (sr as usize / 500).max(1);
+    let lag_max = (sr as usize / 100).min(n - 8);
     if lag_max <= lag_min {
-        return 80.0;
+        return default;
     }
     let mut best_lag = 80usize;
     let mut best_c = -1f32;
@@ -253,7 +268,7 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     if seg.is_empty() {
         return;
     }
-    if paired || out.is_empty() || seg.len() < 160 || out.len() < 320 {
+    if paired || out.is_empty() || seg.len() < 8 || out.len() < 8 {
         out.extend_from_slice(seg);
         return;
     }
@@ -264,9 +279,10 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     if (p_tail / p_head - 1.0).abs() > 0.5 {
         p_tail = p_head;
     }
-    let ov = ((p_tail * 0.35).round() as usize).clamp(24, 48);
+    let min_overlap = (sr as usize / 1000).max(4);
+    let ov = ((p_tail * 0.35).round() as usize).clamp(min_overlap, min_overlap * 2);
     let ov = ov.min(out.len() / 2).min(seg.len() / 2);
-    if ov < 16 {
+    if ov < 4 {
         out.extend_from_slice(seg);
         return;
     }
@@ -299,36 +315,18 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     // otherwise keep its onset intact (important for plosives/unvoiced starts).
     if best_c < 0.55 || best_s > ov / 2 {
         best_s = 0;
-        let mut dot = 0f32;
-        let mut e0 = 0f32;
-        let mut e1 = 0f32;
-        for i in 0..ov {
-            let a = tail_w[i] as f32;
-            let b = seg[i] as f32;
-            dot += a * b;
-            e0 += a * a;
-            e1 += b * b;
-        }
-        let denom = (e0 * e1).sqrt();
-        best_c = if denom > 1e-6 { dot / denom } else { 0.0 };
     }
     let in_w = &seg[best_s..best_s + ov];
     sc.weights.clear();
     sc.weights.reserve(ov);
     let denom = (ov - 1).max(1) as f32;
-    let aligned = best_c > 0.5;
     for i in 0..ov {
         let t = i as f32 / denom;
-        // aligned signals: equal-gain crossfade; incoherent: equal-power
-        let w = if aligned {
-            t
-        } else {
-            (t * std::f32::consts::FRAC_PI_2).sin()
-        };
+        // Complementary raised-cosine weights have zero slope at both ends.
+        let w = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
         sc.weights.push(w);
     }
     let start = out.len() - ov;
-    let old_end = out.len();
     // crossfade into tail region using dst alias via temporary? We can compute
     // directly from old tail + in_w without aliasing.
     sc.mixed.clear();
@@ -336,8 +334,80 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     simd::crossfade_i16(&mut sc.mixed, tail_w, in_w, &sc.weights);
     out.truncate(start);
     out.extend_from_slice(&sc.mixed);
-    let _ = old_end;
     out.extend_from_slice(&seg[best_s + ov..]);
+}
+
+/// Pitch-preserving waveform similarity overlap-add. The target length is
+/// exact, including at rates where suitable shorter/longer units are absent.
+pub fn time_scale_into(x: &[i16], sr: u32, rate: f32, out: &mut Vec<i16>) {
+    out.clear();
+    if x.is_empty() {
+        return;
+    }
+    let rate = if rate.is_finite() {
+        rate.clamp(0.4, 4.0)
+    } else {
+        1.0
+    };
+    let target = ((x.len() as f64 / rate as f64).round() as usize).max(1);
+    if target == x.len() {
+        out.extend_from_slice(x);
+        return;
+    }
+    let window = (sr as usize / 40).max(8).min(x.len()).min(target);
+    if window < 8 || window == target || window == x.len() {
+        for i in 0..target {
+            let pos = i as f64 * (x.len() - 1) as f64 / (target - 1).max(1) as f64;
+            let lo = pos as usize;
+            let hi = (lo + 1).min(x.len() - 1);
+            let frac = (pos - lo as f64) as f32;
+            out.push((x[lo] as f32 * (1.0 - frac) + x[hi] as f32 * frac).round() as i16);
+        }
+        return;
+    }
+    let hop = window / 2;
+    let search = (sr as usize / 200).max(1);
+    let last_source = x.len() - window;
+    let last_target = target - window;
+    out.reserve(target);
+    out.extend_from_slice(&x[..window]);
+    let mut pos = 0;
+    while pos < last_target {
+        pos = (pos + hop).min(last_target);
+        let overlap = out.len() - pos;
+        let expected = ((pos as f64 * last_source as f64 / last_target as f64).round() as usize)
+            .min(last_source);
+        let mut best = expected;
+        if pos != last_target {
+            let mut best_score = f64::NEG_INFINITY;
+            for candidate in expected.saturating_sub(search)..=(expected + search).min(last_source)
+            {
+                let mut dot = 0.0;
+                let mut ea = 0.0;
+                let mut eb = 0.0;
+                for i in (0..overlap).step_by(2) {
+                    let a = out[pos + i] as f64;
+                    let b = x[candidate + i] as f64;
+                    dot += a * b;
+                    ea += a * a;
+                    eb += b * b;
+                }
+                let score = dot / (ea * eb + 1.0).sqrt()
+                    - 0.01 * candidate.abs_diff(expected) as f64 / search as f64;
+                if score > best_score {
+                    best = candidate;
+                    best_score = score;
+                }
+            }
+        }
+        for i in 0..overlap {
+            let t = i as f32 / (overlap - 1).max(1) as f32;
+            let w = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+            out[pos + i] =
+                (out[pos + i] as f32 * (1.0 - w) + x[best + i] as f32 * w).round() as i16;
+        }
+        out.extend_from_slice(&x[best + overlap..best + window]);
+    }
 }
 
 /// Apply a time-varying pitch multiplier `factor(time_sec)` using TD-PSOLA.
@@ -433,7 +503,7 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
     }
     // Voice base F0 for sonya (Hz): target contours are shaped around this
     // neutral pitch; `params.pitch` scales it globally.
-    let base_f0 = 205.0f32;
+    let base_f0 = 215.0f32;
     // Low-passed waveform for epoch picking.
     sc.lp.resize(n, 0f32);
     let mut y = 0f32;
@@ -445,7 +515,7 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
     sc.vconf.resize(n, 0f32);
     for i in 0..n {
         let (_, c) = track.at(i as f32);
-        sc.vconf[i] = if c > 0.25 { 1.0 } else { 0.0 };
+        sc.vconf[i] = ((c - 0.35) / 0.30).clamp(0.0, 1.0);
     }
     let mut smooth = sc.vconf.first().copied().unwrap_or(0.0);
     for i in 0..n {
@@ -463,12 +533,12 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
         safety += 1;
         let ts = t / sr as f32;
         let (period, _conf) = track.at(t);
-        let per = period.clamp(40.0, 320.0);
+        let per = period.clamp(sr as f32 / 550.0, sr as f32 / 65.0);
         let src_f0 = sr as f32 / per;
         let fac = factor(ts as f64, src_f0, base_f0).clamp(0.5, 2.0);
         let hop = (per / fac).max(16.0);
         let epoch = find_epoch(&sc.lp, t, per, n);
-        let wlen = ((per * 2.0).round() as usize).clamp(48, 640);
+        let wlen = ((per * 2.0).round() as usize).clamp(16, sr as usize / 25);
         let half = wlen / 2;
         hann_weights(wlen, &mut sc.hann);
         sc.src_win.clear();
@@ -605,5 +675,25 @@ mod tests {
         }
         let f = crossings as f32 * sr as f32 / out.len() as f32;
         assert!(f > 220.0 && f < 280.0, "f0 {f}");
+    }
+
+    #[test]
+    fn time_scale_controls_duration_without_resampling_pitch() {
+        let sr = 22050;
+        let input = sine(sr as usize, 205.0, sr as f32);
+        let mut output = Vec::new();
+        for rate in [0.6, 1.0, 1.47, 2.0, 4.0] {
+            time_scale_into(&input, sr, rate, &mut output);
+            assert_eq!(
+                output.len(),
+                (input.len() as f64 / rate as f64).round() as usize
+            );
+            let crossings = output.windows(2).filter(|s| s[0] < 0 && s[1] >= 0).count();
+            let measured = crossings as f32 * sr as f32 / output.len() as f32;
+            assert!(
+                (190.0..220.0).contains(&measured),
+                "rate {rate}: {measured} Hz"
+            );
+        }
     }
 }

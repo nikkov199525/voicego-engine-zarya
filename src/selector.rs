@@ -149,6 +149,7 @@ pub struct SelectScratch {
     order: Vec<usize>,
     sdurs: Vec<u32>,
     pair_map: HashMap<([u8; 10], u32), Vec<usize>>,
+    pub(crate) preferred_start: Option<u32>,
 }
 
 /// Select one left-half and one right-half candidate for an interior phone.
@@ -192,6 +193,13 @@ pub fn select_half_pair(
     let max_target = target.max(150.0);
     for (i, r_l) in sc.rec_l.iter().enumerate() {
         let dl = r_l.dur as f64;
+        // Prefer continuing a contiguous recorded span when its duration
+        // and context are competitive with the other candidates.
+        let continuity = if sc.preferred_start == Some(r_l.start) {
+            -0.12
+        } else {
+            0.0
+        };
         if let Some(js) = sc
             .pair_map
             .get(&(r_l.rec10, r_l.start.wrapping_add(r_l.dur)))
@@ -200,7 +208,7 @@ pub fn select_half_pair(
                 let sum = dl + sc.rec_r[j].dur as f64;
                 let dur_cost = (sum - target).abs() / max_target;
                 let rk = rank_w * (i as f64 / denom(nl) + j as f64 / denom(nr));
-                let cost = dur_cost + rk - paired_bonus;
+                let cost = dur_cost + rk - paired_bonus + continuity;
                 if best.map_or(true, |b| cost < b.0) {
                     best = Some((cost, i, j, true));
                 }
@@ -219,7 +227,7 @@ pub fn select_half_pair(
             let sum = dl + sc.rec_r[j].dur as f64;
             let dur_cost = (sum - target).abs() / max_target;
             let rk = rank_w * (i as f64 / denom(nl) + j as f64 / denom(nr));
-            let cost = dur_cost + rk + splice_pen;
+            let cost = dur_cost + rk + splice_pen + continuity;
             if best.map_or(true, |b| cost < b.0) {
                 best = Some((cost, i, j, false));
             }
@@ -228,7 +236,7 @@ pub fn select_half_pair(
             let sum = dl + sc.rec_r[j].dur as f64;
             let dur_cost = (sum - target).abs() / max_target;
             let rk = rank_w * (i as f64 / denom(nl) + j as f64 / denom(nr));
-            let cost = dur_cost + rk + splice_pen;
+            let cost = dur_cost + rk + splice_pen + continuity;
             if best.map_or(true, |b| cost < b.0) {
                 best = Some((cost, i, j, false));
             }

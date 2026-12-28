@@ -88,6 +88,8 @@ const char *zarya_tts_last_error(void);
 
 void zarya_tts_params_init(zarya_tts_params *params);
 void zarya_tts_params_init_low_latency(zarya_tts_params *params);
+/* Size-aware initializer for the legacy and current published layouts. */
+int zarya_tts_params_init_sized(void *params, size_t size, int low_latency);
 
 /* Open a pack directory, or pass NULL to search default voice locations. */
 int zarya_tts_engine_new(const char *pack_dir, zarya_tts_engine **out_engine);

@@ -16,6 +16,9 @@ fn truncated_and_small_inputs_return_errors() {
     // Huge record count without record payload must fail validation.
     data[NREC_OFF..NREC_OFF + 4].copy_from_slice(&1_000_000u32.to_le_bytes());
     assert!(UnitDb::from_bytes(data).is_err());
+    let mut data = empty_db_bytes();
+    data[NREC_OFF..NREC_OFF + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(UnitDb::from_bytes(data).is_err());
     assert!(UnitDb::from_bytes(vec![0xffu8; 4096]).is_err());
 }
 

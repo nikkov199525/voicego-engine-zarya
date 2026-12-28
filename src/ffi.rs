@@ -15,7 +15,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::style;
 use crate::synth::{SynthEngine, SynthError, SynthParams, SAMPLE_RATE};
@@ -61,7 +61,10 @@ fn clear_error() {
 
 fn map_error(e: SynthError) -> c_int {
     match e {
-        SynthError::Cancelled => ZARYA_TTS_ERR_CANCELLED,
+        SynthError::Cancelled => {
+            set_error("cancelled");
+            ZARYA_TTS_ERR_CANCELLED
+        }
         SynthError::Io(s) => {
             set_error(&s);
             ZARYA_TTS_ERR_IO
@@ -174,7 +177,7 @@ pub struct zarya_tts_stream {
     engine: Arc<SynthEngine>,
     params: SynthParams,
     cancel: Arc<AtomicBool>,
-    busy: AtomicBool,
+    busy: Mutex<bool>,
 }
 
 unsafe fn read_cstr_opt(raw: *const c_char, field: &str) -> Result<Option<String>, c_int> {
@@ -198,7 +201,7 @@ unsafe fn params_to_rust(p: *const zarya_tts_params) -> Result<SynthParams, c_in
     }
     const LEGACY_SIZE: usize = std::mem::size_of::<zarya_tts_params_v01>();
     const CURRENT_SIZE: usize = std::mem::size_of::<zarya_tts_params>();
-    let struct_size = ptr::read(p as *const u32) as usize;
+    let struct_size = ptr::read_unaligned(p as *const u32) as usize;
     if struct_size < LEGACY_SIZE || (struct_size > LEGACY_SIZE && struct_size < CURRENT_SIZE) {
         set_error(
             "params struct_size mismatch (call zarya_tts_params_init; legacy 0.1 layout accepted)",
@@ -335,6 +338,49 @@ pub unsafe extern "C" fn zarya_tts_params_init_low_latency(out: *mut zarya_tts_p
     let mut p = zarya_tts_params::zeroed();
     p.chunk_samples = 256;
     *out = p;
+}
+
+/// Initialize either published parameter layout without writing beyond the
+/// caller's declared allocation. Future larger layouts receive the current prefix.
+#[no_mangle]
+pub unsafe extern "C" fn zarya_tts_params_init_sized(
+    out: *mut c_void,
+    size: usize,
+    low_latency: c_int,
+) -> c_int {
+    guard_int(|| {
+        clear_error();
+        let legacy = std::mem::size_of::<zarya_tts_params_v01>();
+        let current = std::mem::size_of::<zarya_tts_params>();
+        if out.is_null() || size < legacy || (size > legacy && size < current) {
+            set_error("invalid parameter allocation size");
+            return ZARYA_TTS_ERR_INVALID;
+        }
+        let mut p = zarya_tts_params::zeroed();
+        if low_latency != 0 {
+            p.chunk_samples = 256;
+        }
+        if size == legacy {
+            ptr::write_unaligned(
+                out.cast::<zarya_tts_params_v01>(),
+                zarya_tts_params_v01 {
+                    struct_size: legacy as u32,
+                    voice: p.voice,
+                    dict_path: p.dict_path,
+                    rate: p.rate,
+                    pitch: p.pitch,
+                    tone: p.tone,
+                    volume: p.volume,
+                    chunk_samples: p.chunk_samples,
+                    jobs: p.jobs,
+                    reserved: p.reserved,
+                },
+            );
+        } else {
+            ptr::write_unaligned(out.cast::<zarya_tts_params>(), p);
+        }
+        ZARYA_TTS_OK
+    })
 }
 
 #[no_mangle]
@@ -610,7 +656,7 @@ pub unsafe extern "C" fn zarya_tts_stream_new(
             engine: Arc::clone(&(*engine).inner),
             params: rust_params,
             cancel: Arc::new(AtomicBool::new(false)),
-            busy: AtomicBool::new(false),
+            busy: Mutex::new(false),
         });
         *out_stream = Box::into_raw(handle);
         ZARYA_TTS_OK
@@ -632,18 +678,18 @@ pub unsafe extern "C" fn zarya_tts_stream_cancel(stream: *mut zarya_tts_stream) 
     if stream.is_null() {
         return;
     }
-    (*stream).cancel.store(true, Ordering::Relaxed);
+    let st = &*stream;
+    if *st.busy.lock().unwrap_or_else(|e| e.into_inner()) {
+        st.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
-struct BusyGuard(*mut zarya_tts_stream);
-impl Drop for BusyGuard {
+struct BusyGuard<'a>(&'a zarya_tts_stream);
+impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                (*self.0).busy.store(false, Ordering::Release);
-                (*self.0).cancel.store(false, Ordering::Relaxed);
-            }
-        }
+        let mut busy = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.cancel.store(false, Ordering::Relaxed);
+        *busy = false;
     }
 }
 
@@ -672,16 +718,16 @@ pub unsafe extern "C" fn zarya_tts_stream_synthesize(
             }
         };
         let st = &*stream;
-        if st
-            .busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
         {
-            set_error("stream is already synthesizing");
-            return ZARYA_TTS_ERR_BUSY;
+            let mut busy = st.busy.lock().unwrap_or_else(|e| e.into_inner());
+            if *busy {
+                set_error("stream is already synthesizing");
+                return ZARYA_TTS_ERR_BUSY;
+            }
+            st.cancel.store(false, Ordering::Relaxed);
+            *busy = true;
         }
-        let _guard = BusyGuard(stream);
-        st.cancel.store(false, Ordering::Relaxed);
+        let _guard = BusyGuard(st);
         let sr = st.engine.sample_rate();
         let cancel = Arc::clone(&st.cancel);
         let params = st.params.clone();

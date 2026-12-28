@@ -60,7 +60,10 @@ fn u32_at(d: &[u8], off: usize) -> Result<u32, String> {
 }
 
 fn read_u32_vec(d: &[u8], off: usize, n: usize) -> Result<Vec<u32>, String> {
-    if off.checked_add(n * 4).map_or(true, |e| e > d.len()) {
+    if n.checked_mul(4)
+        .and_then(|bytes| off.checked_add(bytes))
+        .map_or(true, |e| e > d.len())
+    {
         return Err(format!("unitdb array out of range off={off:#x} n={n}"));
     }
     let mut v = Vec::with_capacity(n);
@@ -83,10 +86,15 @@ impl UnitDb {
         }
         let nrec = u32_at(&data, NREC_OFF)? as usize;
         let rec10_off = REC10_OFF;
-        let rec20_off = rec10_off + ((nrec * 10 + 3) & !3);
+        let rec20_off = nrec
+            .checked_mul(10)
+            .and_then(|size| size.checked_add(3))
+            .and_then(|size| rec10_off.checked_add(size & !3))
+            .ok_or_else(|| format!("unitdb record count overflow: {nrec}"))?;
         let rec20_size = 20usize;
-        if rec20_off
-            .checked_add(nrec * rec20_size)
+        if nrec
+            .checked_mul(rec20_size)
+            .and_then(|size| rec20_off.checked_add(size))
             .map_or(true, |e| e > data.len())
         {
             return Err(format!(
@@ -174,6 +182,14 @@ impl UnitDb {
             self.data[p20 + 3],
         ]);
         raw & 0x7fff_ffff
+    }
+
+    /// End position of the final unit in 0.1 ms ticks.
+    pub fn max_end_ticks(&self) -> u64 {
+        (0..self.nrec)
+            .map(|id| self.rec_start(id as u32) as u64 + self.rec_dur(id as u32) as u64)
+            .max()
+            .unwrap_or(0)
     }
 
     fn lower_bound(keys: &[u32], k: u32) -> usize {
@@ -286,12 +302,15 @@ impl UnitDb {
         out.reserve(cnt);
         for j in 0..cnt {
             let p = base + j * 4;
-            out.push(u32::from_le_bytes([
+            let cid = u32::from_le_bytes([
                 self.data[p],
                 self.data[p + 1],
                 self.data[p + 2],
                 self.data[p + 3],
-            ]));
+            ]);
+            if (cid as usize) < self.nrec && self.rec_dur(cid) > 0 {
+                out.push(cid);
+            }
         }
     }
 

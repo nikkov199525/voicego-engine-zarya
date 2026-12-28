@@ -131,6 +131,37 @@ fn abi_metadata_params_init() {
     );
 }
 
+#[test]
+fn size_aware_init_does_not_overwrite_legacy_buffer() {
+    #[repr(C)]
+    struct LegacyWithCanary {
+        params: std::mem::MaybeUninit<LegacyParams>,
+        canary: u64,
+    }
+    let mut data = LegacyWithCanary {
+        params: std::mem::MaybeUninit::uninit(),
+        canary: 0x1122334455667788,
+    };
+    unsafe {
+        assert_eq!(
+            zarya_tts_params_init_sized(
+                data.params.as_mut_ptr().cast(),
+                std::mem::size_of::<LegacyParams>(),
+                1
+            ),
+            ZARYA_TTS_OK
+        );
+        let params = data.params.assume_init();
+        assert_eq!(
+            params.struct_size as usize,
+            std::mem::size_of::<LegacyParams>()
+        );
+        assert_eq!(params.chunk_samples, 256);
+        assert_eq!(params.volume, 1.0);
+    }
+    assert_eq!(data.canary, 0x1122334455667788);
+}
+
 trait ParamsInit {
     fn zeroed_pub() -> Self;
 }

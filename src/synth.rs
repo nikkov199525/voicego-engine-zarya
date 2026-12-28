@@ -18,7 +18,7 @@ use crate::unitdb::UnitDb;
 
 pub const SAMPLE_RATE: u32 = 22050;
 const JOIN_TAIL_KEEP: usize = 640;
-const SENTENCE_GAP_MS: u32 = 650;
+const MAX_PHRASE_PHONES: usize = 96;
 
 #[derive(Clone, Debug)]
 pub struct SynthParams {
@@ -141,10 +141,17 @@ pub struct VoicePack {
     pub unitdb: UnitDb,
     samples: File,
     samples_offset: u64,
+    samples_len: u64,
+    output_gain: f32,
 }
 
 impl VoicePack {
-    fn open(dir: &Path, samples: File, samples_offset: u64) -> Result<Self, SynthError> {
+    fn open(
+        dir: &Path,
+        samples: File,
+        samples_offset: u64,
+        samples_len: u64,
+    ) -> Result<Self, SynthError> {
         let meta_path = dir.join("meta.tsv");
         let meta_text = std::fs::read_to_string(&meta_path)
             .map_err(|e| SynthError::Io(format!("read {}: {e}", meta_path.display())))?;
@@ -152,6 +159,7 @@ impl VoicePack {
         let mut language = "ru".to_string();
         let mut sample_rate = SAMPLE_RATE;
         let mut version = "0.1.0".to_string();
+        let mut output_gain = None;
         for line in meta_text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -169,6 +177,15 @@ impl VoicePack {
                     })?;
                 }
                 "version" => version = v.to_string(),
+                "output_gain" => {
+                    let gain = v
+                        .parse::<f32>()
+                        .map_err(|_| SynthError::Invalid("invalid output_gain".into()))?;
+                    if !gain.is_finite() || !(0.25..=4.0).contains(&gain) {
+                        return Err(SynthError::Invalid("output_gain outside 0.25..4.0".into()));
+                    }
+                    output_gain = Some(gain);
+                }
                 _ => {}
             }
         }
@@ -186,7 +203,14 @@ impl VoicePack {
         }
         let unitdb_path = dir.join("unitdb.dat");
         let unitdb = UnitDb::load(&unitdb_path).map_err(|e| SynthError::Io(e))?;
+        let required = ((unitdb.max_end_ticks() * sample_rate as u64 + 5000) / 10000) * 2;
+        if required > samples_len || samples_len < 2 {
+            return Err(SynthError::Io(format!(
+                "PCM range has {samples_len} bytes, unit database requires {required}"
+            )));
+        }
         let presets = PresetTable::load_pack(dir).map_err(SynthError::Synth)?;
+        let output_gain = output_gain.unwrap_or(if name == "sonya" { 1.7 } else { 1.0 });
         Ok(Self {
             dir: dir.to_path_buf(),
             name,
@@ -197,6 +221,8 @@ impl VoicePack {
             unitdb,
             samples,
             samples_offset,
+            samples_len,
+            output_gain,
         })
     }
 
@@ -205,6 +231,12 @@ impl VoicePack {
         use std::os::unix::fs::FileExt;
         #[cfg(windows)]
         use std::os::windows::fs::FileExt;
+        if offset
+            .checked_add(dst.len() as u64)
+            .map_or(true, |end| end > self.samples_len)
+        {
+            return Err(SynthError::Io("corpus read past end of PCM range".into()));
+        }
         let offset = self
             .samples_offset
             .checked_add(offset)
@@ -284,7 +316,30 @@ impl SynthEngine {
         if offset > len {
             return Err(SynthError::Invalid("PCM offset past end of file".into()));
         }
-        let pack = VoicePack::open(pack_dir, samples, offset)?;
+        // An offset-only caller may be reading inside a larger container
+        // whose trailing bytes need not be sample-aligned.
+        Self::open_with_sample_range(pack_dir, samples, offset, (len - offset) & !1)
+    }
+
+    /// Open an embedded PCM stream with explicit byte bounds (e.g. ZIP/APK).
+    pub fn open_with_sample_range(
+        pack_dir: &Path,
+        samples: File,
+        offset: u64,
+        length: u64,
+    ) -> Result<Self, SynthError> {
+        let file_len = samples
+            .metadata()
+            .map_err(|e| SynthError::Io(format!("corpus metadata: {e}")))?
+            .len();
+        if offset
+            .checked_add(length)
+            .map_or(true, |end| end > file_len)
+            || length % 2 != 0
+        {
+            return Err(SynthError::Invalid("invalid PCM byte range".into()));
+        }
+        let pack = VoicePack::open(pack_dir, samples, offset, length)?;
         let mut dict = g2p::builtin_dictionary();
         if let Ok(dir) = std::env::var("ZARYA_DICT_DIR") {
             if !dir.is_empty() {
@@ -461,11 +516,17 @@ impl SynthEngine {
     where
         F: FnMut(&[i16]) -> bool,
     {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(SynthError::Cancelled);
+        }
         let params = params.normalized();
         let style = self.resolve_style(&params)?;
         let owned = self.load_optional_dict(&params)?;
         let dict: &Dictionary = owned.as_ref().unwrap_or(&self.dict);
         let phrases = parse_phrases(text, dict);
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(SynthError::Cancelled);
+        }
         if phrases.is_empty() {
             return Ok(());
         }
@@ -501,7 +562,7 @@ impl SynthEngine {
             return Ok(Vec::new());
         }
         let nseg = phrases.iter().map(|p| p.seg).max().unwrap_or(0) + 1;
-        if nseg <= 1 && params.jobs <= 1 {
+        if nseg <= 1 {
             return self.synthesize_vec(text, &params);
         }
         let mut groups: Vec<Vec<usize>> = vec![Vec::new(); nseg];
@@ -526,7 +587,7 @@ impl SynthEngine {
                     let sub: Vec<Phrase> = groups[si].iter().map(|&i| phrases[i].clone()).collect();
                     let mut sc = Scratch::default();
                     let mut seg_out: Vec<i16> = Vec::new();
-                    let lead_len = self.boundary_len(&sub[0], true);
+                    let lead_len = scale_samples(self.boundary_len(&sub[0], true), params.rate);
                     let seg_res = {
                         let mut collect = |c: &[i16]| {
                             seg_out.extend_from_slice(c);
@@ -543,12 +604,6 @@ impl SynthEngine {
                 });
             }
         });
-        let gap_samples = scaled_gap_samples(
-            SENTENCE_GAP_MS as f64,
-            self.pack.sample_rate,
-            &params,
-            &style,
-        );
         let mut out = Vec::new();
         let mut segments: Vec<Option<(Vec<i16>, usize, usize)>> = Vec::with_capacity(nseg);
         for slot in &results {
@@ -562,6 +617,12 @@ impl SynthEngine {
             let (seg, trail_len, _lead_len) = segments[i].take().unwrap_or((Vec::new(), 0, 0));
             out.extend_from_slice(&seg);
             if i + 1 < nseg {
+                let gap_samples = scaled_gap_samples(
+                    phrases[*groups[i].last().unwrap()].segment_gap_ms as f64,
+                    self.pack.sample_rate,
+                    &params,
+                    &style,
+                );
                 let next_lead = segments[i + 1].as_ref().map(|x| x.2).unwrap_or(0);
                 let sil = gap_samples
                     .saturating_sub(trail_len)
@@ -588,18 +649,21 @@ impl SynthEngine {
             sink.check_cancel()?;
             let seg_start = pi == 0 || phrases[pi - 1].is_seg_end || phrases[pi - 1].seg != ph.seg;
             let emit_lead = seg_start;
-            let trail_len = self.run_phrase(ph, params, style, sc, sink, emit_lead)?;
+            let join_previous =
+                pi > 0 && !phrases[pi - 1].is_seg_end && phrases[pi - 1].pause_ms.is_none();
+            let trail_len =
+                self.run_phrase(ph, params, style, sc, sink, emit_lead, join_previous)?;
             last_trail = trail_len;
             if pi + 1 < phrases.len() {
                 let next = &phrases[pi + 1];
                 let silence = if ph.is_seg_end {
                     let gap = scaled_gap_samples(
-                        SENTENCE_GAP_MS as f64,
+                        ph.segment_gap_ms as f64,
                         self.pack.sample_rate,
                         params,
                         style,
                     );
-                    let lead = self.boundary_len(next, true);
+                    let lead = scale_samples(self.boundary_len(next, true), params.rate);
                     gap.saturating_sub(trail_len).saturating_sub(lead)
                 } else {
                     let gap_ms = ph.pause_ms.unwrap_or(0);
@@ -621,6 +685,7 @@ impl SynthEngine {
         sc: &mut Scratch,
         sink: &mut Sink<'_, F>,
         emit_lead: bool,
+        join_previous: bool,
     ) -> Result<usize, SynthError>
     where
         F: FnMut(&[i16]) -> bool,
@@ -632,14 +697,15 @@ impl SynthEngine {
         let cancel = sink.cancel;
         let u = &self.pack.unitdb;
         let mut raw = Vec::with_capacity(ph.chars.len() + 2);
-        raw.push(b'#');
+        raw.push(ph.left_context as u8);
         for &c in &ph.chars {
             raw.push(if c.is_ascii() { c as u8 } else { b'?' });
         }
-        raw.push(b'#');
+        raw.push(ph.right_context as u8);
         let mut phrase = std::mem::take(&mut sc.group);
         phrase.clear();
         let mut spans: Vec<PhoneSpan> = Vec::with_capacity(ph.chars.len());
+        let mut previous_end = None;
         if emit_lead {
             if let Some(c) = cancel {
                 if c.load(Ordering::Relaxed) {
@@ -648,6 +714,9 @@ impl SynthEngine {
                 }
             }
             self.append_boundary(&raw, true, &mut phrase, sc)?;
+            previous_end = self
+                .boundary_cid(&raw, true)
+                .map(|id| u.rec_start(id) + u.rec_dur(id));
         }
         let n = ph.chars.len();
         for pi in 0..n {
@@ -673,10 +742,27 @@ impl SynthEngine {
                 if let Some(&cid) = cands.first() {
                     self.pack
                         .fill_unit(cid, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
-                    psola::join_segment(&mut phrase, &sc.unit_pcm, sr, false, &mut sc.join);
+                    let start = u.rec_start(cid);
+                    psola::join_segment(
+                        &mut phrase,
+                        &sc.unit_pcm,
+                        sr,
+                        previous_end == Some(start),
+                        &mut sc.join,
+                    );
+                    previous_end = Some(start + u.rec_dur(cid));
+                } else {
+                    return Err(SynthError::Synth(format!(
+                        "voice pack has no unit for phone {:?}",
+                        cur as char
+                    )));
                 }
             } else {
-                let word_start = pi == 0 || ph.ends.get(pi - 1).copied().unwrap_or(false);
+                let word_start = if pi == 0 {
+                    ph.starts_word
+                } else {
+                    ph.ends[pi - 1]
+                };
                 let word_end = ph.ends.get(pi).copied().unwrap_or(false);
                 let tgt = selector::target_ticks_ctx(
                     cur as char,
@@ -684,7 +770,8 @@ impl SynthEngine {
                     right as char,
                     word_start,
                     word_end,
-                ) / params.rate as f64;
+                );
+                sc.sel.preferred_start = previous_end;
                 if let Some(choice) = selector::select_half_pair(
                     u,
                     &sc.left_ids,
@@ -697,10 +784,18 @@ impl SynthEngine {
                 ) {
                     self.pack
                         .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
-                    psola::join_segment(&mut phrase, &sc.unit_pcm, sr, false, &mut sc.join);
+                    let start = u.rec_start(choice.cid_l);
+                    psola::join_segment(
+                        &mut phrase,
+                        &sc.unit_pcm,
+                        sr,
+                        previous_end == Some(start),
+                        &mut sc.join,
+                    );
                     self.pack
                         .fill_unit(choice.cid_r, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
                     psola::join_segment(&mut phrase, &sc.unit_pcm, sr, choice.paired, &mut sc.join);
+                    previous_end = Some(u.rec_start(choice.cid_r) + choice.dur_r);
                 }
             }
             let stressed = selector::is_stressed_vowel_raw(cur as char);
@@ -711,7 +806,9 @@ impl SynthEngine {
             });
         }
         let trail_start = phrase.len();
-        self.append_boundary(&raw, false, &mut phrase, sc)?;
+        if ph.is_seg_end || ph.pause_ms.is_some() {
+            self.append_boundary(&raw, false, &mut phrase, sc)?;
+        }
         let trail_len = phrase.len() - trail_start;
         let speech_start = spans.first().map(|s| s.start).unwrap_or(0);
         let speech_end = spans.last().map(|s| s.end).unwrap_or(phrase.len());
@@ -763,19 +860,27 @@ impl SynthEngine {
                 &mut sc.group_shape,
             );
         }
+        if (params.rate - 1.0).abs() > 0.001 {
+            psola::time_scale_into(&sc.group_shape, sr, params.rate, &mut sc.group);
+            std::mem::swap(&mut sc.group, &mut sc.group_shape);
+        }
         // Post-PSOLA persona chain: breath -> EQ -> tone/gain/soft limiter.
         if style.breath_db < -0.01 {
             style::mix_breath(&mut sc.group_shape, sr, style.breath_db, phrase_seed(ph));
         }
         style::apply_eq(&mut sc.group_shape, sr, style);
-        style::apply_output(&mut sc.group_shape, params.volume, params.tone);
+        style::apply_output(
+            &mut sc.group_shape,
+            params.volume * self.pack.output_gain,
+            params.tone,
+        );
         if let Some(c) = cancel {
             if c.load(Ordering::Relaxed) {
                 return Err(SynthError::Cancelled);
             }
         }
-        sink.push_audio_direct(&sc.group_shape)?;
-        Ok(trail_len)
+        sink.push_audio(&sc.group_shape, sr, join_previous, &mut sc.join)?;
+        Ok(scale_samples(trail_len, params.rate))
     }
 
     fn boundary_cid(&self, raw: &[u8], at_start: bool) -> Option<u32> {
@@ -851,6 +956,10 @@ struct Phrase {
     question: bool,
     exclaim: bool,
     seg: usize,
+    segment_gap_ms: u32,
+    left_context: char,
+    right_context: char,
+    starts_word: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -922,8 +1031,19 @@ impl<'a, F: FnMut(&[i16]) -> bool> Sink<'a, F> {
         }
         Ok(())
     }
-    fn push_audio_direct(&mut self, audio: &[i16]) -> Result<(), SynthError> {
-        if !audio.is_empty() {
+    fn push_audio(
+        &mut self,
+        audio: &[i16],
+        sr: u32,
+        join_previous: bool,
+        sc: &mut JoinScratch,
+    ) -> Result<(), SynthError> {
+        self.check_cancel()?;
+        if join_previous
+            && self.buf.len().saturating_sub(self.emit_pos) >= (sr as usize / 500).max(8)
+        {
+            psola::join_segment(&mut self.buf, audio, sr, false, sc);
+        } else if !audio.is_empty() {
             self.buf.extend_from_slice(audio);
         }
         self.flush_ready()
@@ -947,12 +1067,16 @@ impl<'a, F: FnMut(&[i16]) -> bool> Sink<'a, F> {
         }
         self.buf.clear();
         self.emit_pos = 0;
-        Ok(())
+        self.check_cancel()
     }
 }
 
 fn scaled_gap_samples(ms: f64, sr: u32, params: &SynthParams, style: &StyleConfig) -> usize {
     (ms * sr as f64 / 1000.0 * style.pause_scale as f64 / params.rate as f64).round() as usize
+}
+
+fn scale_samples(samples: usize, rate: f32) -> usize {
+    (samples as f64 / rate as f64).round() as usize
 }
 
 fn phrase_seed(ph: &Phrase) -> u32 {
@@ -974,21 +1098,6 @@ fn phrase_seed(ph: &Phrase) -> u32 {
     }
 }
 
-fn piecewise(pts: &[(f32, f32)], x: f32) -> f32 {
-    if x <= pts[0].0 {
-        return pts[0].1;
-    }
-    for w in pts.windows(2) {
-        let (x0, y0) = w[0];
-        let (x1, y1) = w[1];
-        if x <= x1 {
-            let t = (x - x0) / (x1 - x0).max(1e-6);
-            return y0 + (y1 - y0) * t;
-        }
-    }
-    pts[pts.len() - 1].1
-}
-
 fn pitch_target(
     sample: f64,
     speech_start: f64,
@@ -1000,25 +1109,33 @@ fn pitch_target(
 ) -> f32 {
     let pos = ((sample - speech_start) / speech_len.max(1.0)).clamp(0.0, 1.0) as f32;
     let shape = if ph.question {
-        let pts = [
-            (0.0f32, 0.99f32),
-            (0.35, 0.96),
-            (0.55, 1.17),
-            (0.72, 1.03),
-            (1.0, 1.32),
-        ];
-        piecewise(&pts, pos)
+        // The Russian question accent is carried by a stressed vowel.
+        // After the accent, the contour returns toward the base pitch.
+        let accent = spans
+            .iter()
+            .rev()
+            .find(|sp| sp.stressed && sp.end > sp.start)
+            .map(|sp| {
+                ((0.5 * (sp.start + sp.end) as f64 - speech_start) / speech_len).clamp(0.0, 1.0)
+                    as f32
+            })
+            .unwrap_or(0.8);
+        let width = (0.12 + 0.08 / ph.ends.iter().filter(|&&e| e).count().max(1) as f32).max(0.10);
+        let emphasis = (-0.5 * ((pos - accent) / width).powi(2)).exp();
+        1.06 - 0.20 * pos + 0.66 * emphasis
     } else if ph.exclaim {
-        1.24 - 0.36 * pos
+        1.22 - 0.43 * pos
+    } else if !ph.is_seg_end {
+        1.15 - 0.30 * pos
     } else {
-        1.15 - 0.29 * pos
+        1.16 - 0.40 * pos
     };
     let mut bump = 0.0f32;
     let s = sample as usize;
     for sp in spans {
         if sp.stressed && s >= sp.start && s < sp.end && sp.end > sp.start {
             let frac = (s - sp.start) as f32 / (sp.end - sp.start).max(1) as f32;
-            bump += 0.05 * (std::f32::consts::PI * frac).sin();
+            bump += 0.08 * (std::f32::consts::PI * frac).sin();
             break;
         }
     }
@@ -1028,11 +1145,10 @@ fn pitch_target(
 fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
     let segs = g2p::text_to_segments(text, dict);
     let mut phrases: Vec<Phrase> = Vec::new();
-    for (si, seg) in segs.iter().enumerate() {
+    for seg in &segs {
         let mut frags: Vec<(Vec<char>, Vec<bool>, Option<u32>)> = Vec::new();
         let mut cur_chars: Vec<char> = Vec::new();
         let mut cur_ends: Vec<bool> = Vec::new();
-        let mut pending_pause: Option<u32> = None;
         for item in &seg.items {
             match item {
                 g2p::TargetItem::Phone(tp) => {
@@ -1041,7 +1157,6 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                             cur_chars.push(c);
                             cur_ends.push(tp.words_after);
                         }
-                        pending_pause = None;
                     }
                 }
                 g2p::TargetItem::PauseMs(ms) => {
@@ -1054,31 +1169,70 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                     } else if let Some(last) = frags.last_mut() {
                         last.2 = Some(last.2.unwrap_or(0).max(*ms));
                     }
-                    pending_pause = Some(*ms);
                 }
             }
         }
         if !cur_chars.is_empty() {
-            frags.push((cur_chars, cur_ends, pending_pause.filter(|_| false)));
+            frags.push((cur_chars, cur_ends, None));
         }
         if frags.is_empty() {
             continue;
         }
         let nf = frags.len();
+        let segment_index = phrases.last().map_or(0, |p| p.seg + 1);
         for (fi, (mut chars, ends, pause)) in frags.into_iter().enumerate() {
             // voicing assimilation across phones in the phrase fragment
             g2p::apply_voicing_chars(&mut chars);
-            let is_last = fi + 1 == nf;
-            phrases.push(Phrase {
-                chars,
-                ends,
-                pause_ms: pause,
-                is_seg_end: is_last,
-                question: seg.question && is_last,
-                exclaim: seg.exclaim && is_last,
-                seg: si,
-            });
+            let mut start = 0;
+            while start < chars.len() {
+                let limit = (start + MAX_PHRASE_PHONES).min(chars.len());
+                let end = if limit == chars.len() {
+                    limit
+                } else {
+                    (start + MAX_PHRASE_PHONES / 2..limit)
+                        .rev()
+                        .find(|&i| ends[i])
+                        .map_or(limit, |i| i + 1)
+                };
+                let at_boundary = end == chars.len();
+                let is_last = fi + 1 == nf && at_boundary;
+                phrases.push(Phrase {
+                    chars: chars[start..end].to_vec(),
+                    ends: ends[start..end].to_vec(),
+                    pause_ms: if at_boundary { pause } else { None },
+                    is_seg_end: is_last,
+                    question: seg.question && is_last,
+                    exclaim: seg.exclaim && is_last,
+                    seg: segment_index,
+                    segment_gap_ms: seg.trailing_pause_ms,
+                    left_context: if start > 0 { chars[start - 1] } else { '#' },
+                    right_context: chars.get(end).copied().unwrap_or('#'),
+                    starts_word: start == 0 || ends[start - 1],
+                });
+                start = end;
+            }
         }
     }
     phrases
+}
+
+/// Diagnostic representation of the actual synthesis phrases, including
+/// the same bounded fragments and intonation flags used by the renderer.
+pub fn dump_plan(text: &str, dict: &Dictionary) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for ph in parse_phrases(text, dict) {
+        let raw: String = ph.chars.iter().collect();
+        let bits: String = ph.ends.iter().map(|&b| if b { '1' } else { '0' }).collect();
+        let _ = writeln!(
+            out,
+            "P\t{}\t{}\t{}\t{}\t{}",
+            u8::from(ph.question),
+            u8::from(ph.exclaim),
+            ph.pause_ms.map_or(-1, i64::from),
+            raw,
+            bits
+        );
+    }
+    out
 }

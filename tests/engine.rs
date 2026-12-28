@@ -75,6 +75,38 @@ fn latin_and_mixed_sentences_produce_audio() {
 }
 
 #[test]
+fn character_navigation_and_long_continuous_stream() {
+    let Some(eng) = engine() else { return };
+    let params = SynthParams::low_latency();
+    for symbol in ["ъ", "й", "Z", "0", "?", "@", "₽", " ", "\t", "🙂", "π"] {
+        let pcm = eng.synthesize_vec(symbol, &params).unwrap();
+        assert!(
+            pcm.len() > 2000 && pcm.iter().any(|&v| v.unsigned_abs() > 100),
+            "{symbol:?}"
+        );
+    }
+    let text = "Проверка длинной строки без знаков препинания ".repeat(100);
+    let t0 = Instant::now();
+    let mut calls = 0;
+    let result = eng.synthesize_with(&text, &params, None, |_| {
+        calls += 1;
+        false
+    });
+    assert!(matches!(result, Err(SynthError::Cancelled)));
+    assert_eq!(calls, 1);
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "first callback took {:?}",
+        t0.elapsed()
+    );
+    let pre_cancel = AtomicBool::new(true);
+    assert!(matches!(
+        eng.synthesize_with("", &params, Some(&pre_cancel), |_| true),
+        Err(SynthError::Cancelled)
+    ));
+}
+
+#[test]
 fn streaming_matches_vec_and_chunks() {
     let Some(eng) = engine() else {
         return;
