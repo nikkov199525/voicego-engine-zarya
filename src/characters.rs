@@ -34,7 +34,7 @@ pub fn character_name(c: char) -> String {
         'щ' => "ща",
         'ъ' => "твёрдый знак",
         'ы' => "бу́ква ы",
-        'ь' => "мя́гкий знак",
+        'ь' => "мягкий знак",
         'э' => "э",
         'ю' => "ю",
         'я' => "я",
@@ -195,7 +195,7 @@ pub fn character_name(c: char) -> String {
     name.to_string()
 }
 
-/// Isolated-letter pronunciation, including the onset before a free vowel.
+/// Letter names with optional vowel separators for spelling runs.
 /// Multiword names are handled by the ordinary language frontend.
 pub(crate) fn letter_phones(c: char) -> Option<&'static str> {
     Some(match c.to_lowercase().next()? {
@@ -242,9 +242,9 @@ pub(crate) fn letter_phones(c: char) -> Option<&'static str> {
         'l' => "?El",
         'm' => "?Em",
         'n' => "?En",
-        'o' => "ou",
+        'o' => "oJ",
         'p' => "Pi",
-        'q' => "kju",
+        'q' => "kjU",
         'r' => "ar",
         's' => "?Es",
         't' => "Ti",

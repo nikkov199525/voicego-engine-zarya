@@ -158,8 +158,9 @@ JYIHaAyiuU^$@oOeEPpBbTtDdKkGgFfVvXxCcswzWSqQZhNnRrMmLlj?#
 ```
 
 - Stressed vowels: `a A o O e E i y u U`.
-- Reduced vowels: `^ @ $ I J Y` (`^`/`@` hard-vowel reduction, `$`/`I`
-  soft/sibilant reduction, `J`/`Y` unstressed `у`).
+- Reduced vowels include `^` and `@` after hard consonants, `$` and `I`
+  after soft consonants and sibilants, `J` and `Y` for unstressed `у`,
+  and `H` for reduced `о` in vowel sequences.
 - Hard/soft consonant pairs: `p/P`, `b/B`, `t/T`, `d/D`, `k/K`, `g/G`,
   `f/F`, `v/V`, `s/C`, `z/w`, `x/X`, `m/M`, `n/N`, `l/L`, `r/R`.
 - Always hard/soft: `Z` (ж), `S` (ш), `Q` (ч), `W` (щ), `c` (ц), `j` (й).

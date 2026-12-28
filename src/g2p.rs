@@ -4,10 +4,9 @@
 //!
 //! The rules are our own formulation of standard Russian orthoepy:
 //!  - palatalization before е, ё, и, ю, я, ь;
-//!  - iotation after vowels, word start, ъ and ь (`j` + vowel);
-//!  - vowel reduction: first-pretonic / word-final а,о -> Ah, other
-//!    unstressed а,о -> HEh; unstressed е,я after soft cons -> i in first
-//!    pretonic position, HEh otherwise; и -> i; ы and и after ж,ш,ц -> Ii;
+//!  - iotation at word start, after signs and in accented vowel sequences;
+//!  - stress-dependent vowel reduction, including a distinct weak vowel
+//!    after soft consonants and contraction of weak vowel sequences;
 //!  - regressive voicing assimilation for obstruents and final devoicing;
 //!  - lexical exceptions (что, конечно, сегодня, -ого/-его, etc.);
 //!  - stress from an embedded dictionary + small rule set (ё, single vowel),
@@ -2579,24 +2578,36 @@ fn word_to_phones_ctx(
         }
     }
     if latin {
-        return raw_sequence(&crate::english::fallback(word));
+        if let Some(phones) = crate::english::inflected(&lw, |base| {
+            dict.words.get(base)?.phones.as_ref()?;
+            Some(word_to_phones_ctx(base, dict, None, None, None))
+        }) {
+            return phones;
+        }
+        let mut phones = raw_sequence(&crate::english::fallback(word));
+        let mut accent = false;
+        for (_, stressed) in &mut phones {
+            *stressed &= !accent && !weak;
+            accent |= *stressed;
+        }
+        return phones;
     }
     let fixed_opt: Option<&str> = match lw.as_str() {
         "что" => Some("Sto"),
         "чтобы" => Some("StobI"),
         "чтоб" => Some("Stop"),
         "конечно" => Some("k^NeSn@"),
-        "сегодня" => Some("C$vodN@"),
-        "пожалуйста" => Some("p^Zalust@"),
+        "сегодня" => Some("C$vodN$"),
+        "пожалуйста" => Some("p^ZalJst@"),
         "россии" => Some("r^Ci"),
         "и" if marked_stress.is_none() => {
             if prev
                 .and_then(|s| s.chars().last())
                 .is_some_and(|c| is_consonant_char(c) && !is_always_soft(c))
             {
-                Some("y")
+                Some(if weak { "I" } else { "y" })
             } else {
-                Some("i")
+                Some(if weak { "$" } else { "i" })
             }
         }
         _ => None,
@@ -2706,170 +2717,97 @@ fn word_to_phones_ctx(
                 || (c == 'и' && (i == 0 || prev_char.is_some_and(is_vowel_char)))
                 || prev_phoneme_soft;
             let after_hard_sib = matches!(prev_char, Some('ж') | Some('ш') | Some('ц'));
-            let after_ts = matches!(prev_char, Some('ц'));
             let first_pretonic = weak || vord + 1 == stress as i32;
-            if iotated {
+            // Keep the glide before an accent, after a separating sign and
+            // initially. Unstressed vowel sequences often have no glide.
+            let hiatus = prev_char.is_some_and(is_vowel_char);
+            if iotated && (!hiatus || stressed) {
                 out.push('j');
             }
-            let raw: char = match c {
-                'а' => {
-                    if stressed {
-                        if after_soft {
-                            'A'
-                        } else {
-                            'a'
-                        }
-                    } else if after_soft {
-                        '$'
-                    } else if first_pretonic {
-                        '^'
-                    } else if after_hard_sib {
-                        '@'
+            let raw = match c {
+                'а' | 'я' if stressed => {
+                    if after_soft {
+                        'A'
                     } else {
-                        '@'
+                        'a'
                     }
                 }
-                'о' => {
-                    if stressed {
-                        if after_soft {
-                            'O'
-                        } else {
-                            'o'
-                        }
-                    } else if after_soft {
-                        '$'
-                    } else if first_pretonic {
-                        '^'
-                    } else if after_hard_sib {
-                        '@'
-                    } else {
-                        '@'
-                    }
-                }
-                'у' => {
-                    if stressed {
-                        if after_soft {
-                            'U'
-                        } else {
-                            'u'
-                        }
-                    } else if after_soft {
-                        'Y'
-                    } else {
-                        'J'
-                    }
-                }
-                'ы' => 'y',
-                'и' => {
-                    if !after_soft {
-                        'y'
-                    } else {
-                        'i'
-                    }
-                }
-                'э' => {
-                    if stressed || i == 0 {
-                        'E'
-                    } else {
-                        'I'
-                    }
-                }
-                'е' => {
-                    if prev_char.is_some_and(|c| hard_e_in_loanword(&lw, c)) {
-                        'E'
-                    } else if iotated {
-                        if stressed {
-                            'e'
-                        } else if first_pretonic {
-                            '$'
-                        } else {
-                            'I'
-                        }
-                    } else if after_hard_sib {
-                        if stressed {
-                            'E'
-                        } else {
-                            'I'
-                        }
-                    } else if after_soft {
-                        if stressed {
-                            'e'
-                        } else if first_pretonic {
-                            '$'
-                        } else {
-                            'I'
-                        }
-                    } else if stressed {
-                        'E'
-                    } else {
-                        'I'
-                    }
-                }
-                'ё' => {
-                    if after_hard_sib {
-                        'o'
-                    } else if after_soft {
+                'о' | 'ё' if stressed => {
+                    if after_soft {
                         'O'
                     } else {
                         'o'
                     }
                 }
-                'ю' => {
-                    if after_soft {
-                        if stressed {
-                            'U'
-                        } else {
-                            'Y'
-                        }
-                    } else if stressed {
-                        'u'
-                    } else {
-                        'J'
-                    }
-                }
-                'я' => {
-                    if after_soft {
-                        if stressed {
-                            'A'
-                        } else if first_pretonic {
-                            '$'
-                        } else {
-                            '@'
-                        }
-                    } else if stressed {
-                        'a'
-                    } else if first_pretonic {
+                'о' if prev_char == Some('о') && out.last() == Some(&'@') => {
+                    // Weak оо shares one nucleus in сообщение, зоопарк etc.
+                    out.pop();
+                    if first_pretonic {
                         '^'
-                    } else if after_hard_sib {
-                        if after_ts {
-                            '@'
-                        } else {
-                            'I'
-                        }
                     } else {
                         '@'
                     }
                 }
+                'о' if hiatus => 'H',
+                'я' if prev_char == Some('я') => '@',
+                'а' | 'я' | 'о' if after_soft => '$',
+                'а' | 'я' | 'о' if first_pretonic => '^',
+                'а' | 'я' | 'о' if after_hard_sib && prev_char != Some('ц') => 'I',
+                'а' | 'я' | 'о' => '@',
+                'у' | 'ю' => match (stressed, after_soft) {
+                    (true, true) => 'U',
+                    (true, false) => 'u',
+                    (false, true) => 'Y',
+                    (false, false) => 'J',
+                },
+                'ы' if stressed => 'y',
+                'ы' => 'I',
+                'и' if stressed => {
+                    if after_soft {
+                        'i'
+                    } else {
+                        'y'
+                    }
+                }
+                'и' if after_soft => '$',
+                'и' => 'I',
+                'э' if stressed => 'E',
+                'э' => 'I',
+                'е' if prev_char.is_some_and(|c| hard_e_in_loanword(&lw, c)) => 'E',
+                'е' if stressed => {
+                    if after_soft {
+                        'e'
+                    } else {
+                        'E'
+                    }
+                }
+                'е' if after_soft => '$',
+                'е' => 'I',
                 _ => '\0',
             };
+            // Only contract two *unstressed* vowels. Preserve the ordinal
+            // above for every written vowel, including a contracted one.
+            if !stressed
+                && prev_char == Some('и')
+                && out.last() == Some(&'$')
+                && matches!(raw, '$' | 'Y')
+            {
+                out.pop();
+            }
             if raw != '\0' {
                 if stressed {
                     stressed_positions.push(out.len());
                 }
                 out.push(raw);
             }
-            prev_phoneme_soft = after_soft;
+            // Palatalization belongs to the consonant. In a vowel sequence
+            // such as -ео or -ио it cannot pass across the first vowel.
+            prev_phoneme_soft = false;
             i += 1;
             continue;
         }
-        if c == 'с' && i + 1 < n && chars[i + 1] == 'ч' {
-            out.push('W');
-            prev_phoneme_soft = true;
-            i += 2;
-            continue;
-        }
-        if c == 'з' && i + 1 < n && chars[i + 1] == 'ч' {
-            out.push('W');
+        if matches!(c, 'с' | 'з' | 'д' | 'т') && chars.get(i + 1) == Some(&'ч') {
+            out.push(if matches!(c, 'с' | 'з') { 'W' } else { 'Q' });
             prev_phoneme_soft = true;
             i += 2;
             continue;
@@ -2901,12 +2839,7 @@ fn word_to_phones_ctx(
             i += 4;
             continue;
         }
-        if i + 1 < n
-            && chars[i + 1] == c
-            && c != 'ь'
-            && c != 'ъ'
-            && !matches!(c, 'в' | 'д' | 'м' | 'л' | 'с' | 'т')
-        {
+        if i + 1 < n && chars[i + 1] == c && c != 'ь' && c != 'ъ' && !matches!(c, 'в' | 'т') {
             let soft_i = soft[i] || soft[i + 1];
             if let Some(raw) = consonant_raw(c, soft_i) {
                 out.push(raw);
@@ -2917,14 +2850,6 @@ fn word_to_phones_ctx(
         }
         if c == 'д' && i + 1 < n && chars[i + 1] == 'ц' {
             i += 1;
-            continue;
-        }
-        if c == 'с' && i + 2 < n && chars[i + 1] == 'с' && chars[i + 2] == 'к' {
-            if let Some(raw) = consonant_raw('с', soft[i]) {
-                out.push(raw);
-                prev_phoneme_soft = soft[i];
-            }
-            i += 2;
             continue;
         }
         if let Some(raw) = consonant_raw(c, soft[i]) {
@@ -3329,6 +3254,9 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
 pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment> {
     let symbol = crate::characters::isolated_symbol(text);
     if let Some(phones) = symbol.and_then(crate::characters::letter_phones) {
+        // A free vowel already has a natural onset after the leading pause.
+        // Keep the separator in initials and spelling runs between words.
+        let phones = phones.strip_prefix('?').unwrap_or(phones);
         let items = phones
             .chars()
             .enumerate()
@@ -4020,4 +3948,30 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
         }
     }
     segments
+}
+
+#[test]
+fn english_stress_points_to_a_full_vowel() {
+    let dict = builtin_dictionary();
+    for line in include_str!("../dicts/en_stress.tsv").lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let (word, ordinal) = line.split_once('\t').unwrap();
+        let ordinal = ordinal.parse::<usize>().unwrap() - 1;
+        let entry = &dict.words[word];
+        assert_eq!(entry.stress, Some(ordinal), "{word}");
+        let vowel = entry
+            .phones
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.chars().next())
+            .filter(|&p| crate::selector::is_vowel_raw(p))
+            .nth(ordinal);
+        assert!(
+            vowel.is_some_and(crate::selector::is_stressed_vowel_raw),
+            "{word}: {vowel:?}"
+        );
+    }
 }

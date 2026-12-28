@@ -121,6 +121,10 @@ fn isolated_names_preserve_volume_and_tempo_controls() {
         "£",
         "❤\u{fe0f}",
         "PDF",
+        "Словарь",
+        "Ссылка",
+        "Сообщение",
+        "Settings",
     ] {
         let mut params = SynthParams::default();
         let normal = eng.synthesize_vec(symbol, &params).unwrap();
