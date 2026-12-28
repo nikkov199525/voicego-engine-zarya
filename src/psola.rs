@@ -476,7 +476,7 @@ pub fn apply_pitch_contour<F: Fn(f64) -> f32>(
 
 /// Target absolute F0 shaping: `target(time_sec, base_f0)` returns desired Hz.
 /// The source pitch track is flattened toward the target contour while
-/// preserving duration; `base_f0` is the phrase's voiced median F0.
+/// preserving duration; `base_f0` is the calibrated voice baseline.
 pub fn apply_pitch_contour_abs<F: Fn(f64, f32) -> f32>(
     x: &[i16],
     sr: u32,

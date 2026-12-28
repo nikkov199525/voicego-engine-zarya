@@ -559,9 +559,6 @@ impl Dictionary {
                 continue;
             }
             let kind = dict_kind_from_name(name);
-            if kind == DictKind::Auto && !name.starts_with("ru_") && !name.contains("dict") {
-                // Unknown .tsv/.txt overlay file: still parse in auto mode.
-            }
             files.push((dict_kind_priority(kind), name.to_lowercase(), path));
         }
         files.sort();
@@ -2403,7 +2400,8 @@ fn word_to_phones_ctx(
         })
         .collect();
     let latin = lw.chars().any(|c| c.is_ascii_alphabetic());
-    if latin && lw.len() == 1 && prev == Some("плюс") {
+    if latin && lw.len() == 1 && prev.is_some_and(|s| s == "плюс" || s.eq_ignore_ascii_case("plus"))
+    {
         return raw_sequence(crate::english::letter_name(lw.chars().next().unwrap()));
     }
     if latin
@@ -3163,6 +3161,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 _ => None,
             });
             let mut expanded: Vec<String> = Vec::new();
+            let mut field_boundaries = Vec::new();
             match kind {
                 TokKind::Word(w) => expanded.push(w),
                 TokKind::Measure(symbol) => {
@@ -3204,14 +3203,25 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 }
                 TokKind::Version(components) => {
                     for (i, value) in components.iter().enumerate() {
-                        if i > 0 {
+                        // Russian version identifiers are spoken as a sequence
+                        // of components. IP addresses retain their separators.
+                        if i > 0
+                            && (english_only
+                                || prev_word
+                                    .as_deref()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case("ip")))
+                        {
                             expanded.push(if english_only {
                                 "point".into()
                             } else {
                                 "точка".into()
                             });
                         }
-                        if let Ok(number) = value.parse::<u64>() {
+                        if let Some(number) = value
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|_| value.len() == 1 || !value.starts_with('0'))
+                        {
                             if english_only {
                                 expanded.extend(crate::english::number_words(number));
                             } else {
@@ -3264,10 +3274,14 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                         expanded.extend(crate::english::number_words(field as u64));
                     }
                 }
-                TokKind::Clock { h, m, s } if matches!(prev_word.as_deref(), Some("в" | "во")) =>
+                TokKind::Clock { h, m, s }
+                    if s.is_some() || matches!(prev_word.as_deref(), Some("в" | "во")) =>
                 {
                     expanded.extend(number_to_words(dict, h as u64, None, false));
                     for field in std::iter::once(m).chain(s) {
+                        if s.is_some() || field == 0 {
+                            field_boundaries.push(expanded.len());
+                        }
                         if field < 10 {
                             expanded.push(units_word(dict, 0, false));
                         }
@@ -3309,11 +3323,16 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 }
                 TokKind::Decimal { int, frac } => decimal_words(dict, int, &frac, &mut expanded),
             }
-            for w in expanded {
+            for (word_idx, w) in expanded.into_iter().enumerate() {
+                if field_boundaries.contains(&word_idx) {
+                    items.push(TargetItem::PauseMs(140));
+                    english.push(false);
+                }
                 let english_key = w.to_ascii_lowercase();
                 let spell_abbreviation = w.len() > 1
                     && w.bytes().all(|b| b.is_ascii_alphabetic())
                     && (english_key == "ctrl"
+                        || (english_key == "pdf" && w == "PDF" && !english_only)
                         || (english_key == "org" && prev_surface.as_deref() == Some("точка"))
                         || (!dict.words.contains_key(&english_key)
                             && (w.bytes().all(|b| b.is_ascii_uppercase())
@@ -3389,6 +3408,44 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
     while i < bytes.len() {
         let c = text[i..].chars().next().unwrap();
         if c.is_ascii_digit() {
+            // A leading country code and a following group are separate
+            // numbers, even when the groups have thousands-like widths.
+            if text[..i].ends_with('+') {
+                let mut groups = Vec::new();
+                let mut end = i;
+                let mut count = 0;
+                for group in text[i..].split(' ') {
+                    let digits = group.bytes().take_while(u8::is_ascii_digit).count();
+                    if digits == 0 || digits > 3 {
+                        break;
+                    }
+                    groups.push(&group[..digits]);
+                    count += digits;
+                    end += digits;
+                    if digits != group.len() {
+                        break;
+                    }
+                    end += 1;
+                }
+                if count >= 7 && groups.len() >= 3 {
+                    for digits in groups {
+                        let kind = if digits.starts_with('0') {
+                            TokKind::Digits(digits.into())
+                        } else {
+                            TokKind::Number {
+                                value: digits.parse().unwrap(),
+                                suffix: None,
+                            }
+                        };
+                        tokens.push(Tok {
+                            kind,
+                            pause_after: 0,
+                        });
+                    }
+                    i = end.min(text.len());
+                    continue;
+                }
+            }
             let version_context = tokens.last().is_some_and(|t| matches!(&t.kind,
                 TokKind::Word(w) if matches!(w.to_ascii_lowercase().as_str(), "версия" | "version" | "build" | "сборка" | "ip")));
             let (kind, next) = parse_numeric_at(&text, i, version_context, true);
