@@ -26,10 +26,14 @@ Header: `include/zarya_tts.h`. Link against `libzarya_tts.so` or
 `zarya_tts_params_init()` or `zarya_tts_params_init_low_latency()` so that
 `struct_size` matches `sizeof(zarya_tts_params)`. `zarya_tts_stream_new()`
 accepts either the current `struct_size` or the legacy 0.1 layout size (64
-bytes on 64-bit targets, fields through `reserved[4]`); a legacy caller gets
+bytes on 64-bit targets and 52 on 32-bit targets, fields through `reserved[4]`); a legacy caller gets
 neutral persona defaults for all appended fields. Any other smaller/partial
 `struct_size` is rejected with `ZARYA_TTS_ERR_INVALID`. Sizes at least as
 large as the current struct are read using the current prefix.
+
+The size-aware `zarya_tts_params_init_sized()` function accepts a pointer, its
+allocated size and a low-latency flag. Call it for legacy-sized buffers. The unsized initializers
+require storage for the current struct.
 
 Defaults: rate 1.0, pitch 1.0, tone 0.0, volume 1.0, chunk 512 samples,
 jobs 1, neutral persona (`preset`/`persona` NULL, `flags` 0, pitch_semitones

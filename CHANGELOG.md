@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Windows positional PCM reads and bounded embedded PCM ranges.
+- Russian and English mixed-text frontend, numeric and technical normalization,
+  character navigation and explicit spelling, expanded pronunciation handling.
+- Pitch-preserving tempo scaling, calibrated amplitude and clause/character
+  contours, tuned unit durations and smoothed joins and phrase boundaries.
+- Bounded streaming, cancellation checks, size-aware C ABI initialization and
+  CLI argument/overlay validation.
+- DTW-aligned quality metrics with timeline measurements and explicit rejection
+  of empty output; deterministic bounded-memory voice pack packaging.
+
 ## 0.2.0 (2026-12-27)
 
 - Persona/timbre preset subsystem: 12 canonical built-in presets

@@ -158,8 +158,32 @@ fn character_names_and_spell_mode() {
     assert_eq!(raw_one("."), raw_one("то́чка"));
     assert_eq!(raw_one("ъ"), raw_one("твёрдый знак"));
     assert_eq!(raw_one("A"), raw_one("эй"));
+    assert_eq!(raw_one("-"), raw_one("тире́"));
+    assert_eq!(raw_one("/"), raw_one("слэш"));
+    assert_eq!(raw_one("&"), raw_one("энд"));
+    assert_eq!(raw_one("="), raw_one("знак равно́"));
     assert_eq!(raw_one("❤\u{fe0f}"), raw_one("се́рдце"));
     let spelling = zarya_tts::characters::spell_text("Б2?");
     assert_eq!(spelling, "бэ, два, вопроси́тельный знак");
     assert!(raw_lines(&spelling).len() == 1);
+}
+
+#[test]
+fn technical_names_and_numbers_stay_in_one_phrase() {
+    assert_eq!(raw_lines("C:\\Users\\Public"), raw_lines("C: Users Public"));
+    let filename = raw_lines("test-v2.zip");
+    assert_eq!(filename.len(), 1);
+    assert!(filename[0].contains("toQk"));
+    assert_eq!(raw_lines("info@example.org").len(), 1);
+    assert_eq!(raw_lines("версия 1.2.3").len(), 1);
+    assert_eq!(raw_one("-15"), raw_one("минус 15"));
+    assert_eq!(raw_one("007"), raw_one("ноль ноль семь"));
+    assert_eq!(raw_one("Open 15 files"), raw_one("Open fifteen files"));
+    assert_eq!(raw_one("Цена $15"), raw_one("Цена 15 долларов"));
+    assert_eq!(raw_one("Цена 15$"), raw_one("Цена 15 долларов"));
+    assert_eq!(raw_one("Pay $15 now"), raw_one("Pay fifteen dollars now"));
+    assert_eq!(
+        raw_one("Save 15% today"),
+        raw_one("Save fifteen percent today")
+    );
 }

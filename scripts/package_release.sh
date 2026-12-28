@@ -77,13 +77,14 @@ find "$STAGE" -exec touch -h -d '@0' {} +
 )
 
 mkdir -p "$OUTDIR"
+OUTDIR="$(cd "$OUTDIR" && pwd)"
 ARCHIVE="zarya-tts-${VERSION}-${PLATFORM}.tar.gz"
 (
     cd "$STAGE"
     find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort \
         | tar --format=gnu --no-recursion --mtime='UTC 1970-01-01' \
               --owner=0 --group=0 --numeric-owner -cf - -T - \
-        | gzip -n -9 > "$ROOT/$OUTDIR/$ARCHIVE"
+        | gzip -n -9 > "$OUTDIR/$ARCHIVE"
 )
 (
     cd "$OUTDIR"
@@ -91,7 +92,7 @@ ARCHIVE="zarya-tts-${VERSION}-${PLATFORM}.tar.gz"
 )
 
 RUSTC_VERSION="$(rustc --version 2>/dev/null || echo unknown)"
-python3 - "$ROOT/$OUTDIR" "$ARCHIVE" "$VERSION" "$TAG" "$PLATFORM" "$RUSTC_VERSION" "$STAGE" <<'PY'
+python3 - "$OUTDIR" "$ARCHIVE" "$VERSION" "$TAG" "$PLATFORM" "$RUSTC_VERSION" "$STAGE" <<'PY'
 import hashlib, json, os, sys
 outdir, archive, version, tag, platform, rustc, stage = sys.argv[1:]
 files = {}

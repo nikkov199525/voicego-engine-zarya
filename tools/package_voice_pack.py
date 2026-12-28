@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
-import io
 import json
 import os
 import re
@@ -72,10 +71,6 @@ def fail(msg: str) -> None:
     raise PackError(msg)
 
 
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -118,10 +113,10 @@ def parse_meta(raw: bytes, label: str) -> dict[str, str]:
     return fields
 
 
-def collect_pack(pack_dir: Path) -> dict[str, bytes]:
+def collect_pack(pack_dir: Path) -> dict[str, Path]:
     if pack_dir.is_symlink() or not pack_dir.is_dir():
         fail(f"pack directory is not a real directory: {pack_dir}")
-    entries: dict[str, bytes] = {}
+    entries: dict[str, Path] = {}
     for item in sorted(pack_dir.iterdir(), key=lambda p: p.name):
         if item.name.startswith("."):
             continue
@@ -132,15 +127,15 @@ def collect_pack(pack_dir: Path) -> dict[str, bytes]:
             fail(f"{item.name}: must be a regular file (symlinks are not allowed)")
         if st.st_size <= 0 or st.st_size > MAX_FILE:
             fail(f"{item.name}: invalid size {st.st_size}")
-        entries[item.name] = item.read_bytes()
+        entries[item.name] = item
     missing = [name for name in PACK_FILES if name not in entries]
     if missing:
         fail(f"pack directory missing: {', '.join(missing)}")
     return entries
 
 
-def validate_pack(pack_id: str, entries: dict[str, bytes], label: str) -> dict:
-    fields = parse_meta(entries["meta.tsv"], f"{label}/meta.tsv")
+def validate_pack(pack_id: str, entries: dict[str, Path], label: str) -> dict:
+    fields = parse_meta(entries["meta.tsv"].read_bytes(), f"{label}/meta.tsv")
     if fields["name"] != pack_id:
         fail(f"{label}: meta name {fields['name']!r} != {pack_id!r}")
     if fields["language"] != "ru":
@@ -153,19 +148,22 @@ def validate_pack(pack_id: str, entries: dict[str, bytes], label: str) -> dict:
         fail(f"{label}: sample_rate {rate} != 22050")
     if fields.get("engine") not in (None, "zarya"):
         fail(f"{label}: meta engine {fields.get('engine')!r} != 'zarya'")
-    if len(entries["unitdb.dat"]) <= 0:
+    if fields.get("channels", "1") != "1" or fields.get("sample_format", "s16le").lower() != "s16le":
+        fail(f"{label}: PCM must be mono S16LE")
+    if entries["unitdb.dat"].stat().st_size <= 0:
         fail(f"{label}: unitdb.dat is empty")
-    if len(entries["samples.pcm"]) < 2:
-        fail(f"{label}: samples.pcm is empty")
+    pcm_size = entries["samples.pcm"].stat().st_size
+    if pcm_size < 2 or pcm_size % 2:
+        fail(f"{label}: samples.pcm must contain complete 16-bit samples")
     if "presets.toml" in entries:
         try:
-            entries["presets.toml"].decode("utf-8")
+            entries["presets.toml"].read_text(encoding="utf-8")
         except UnicodeDecodeError:
             fail(f"{label}: presets.toml is not valid UTF-8")
     return {"fields": fields, "sample_rate": rate}
 
 
-def write_deterministic_tar_gz(archive_path: Path, entries: dict[str, bytes]) -> tuple[str, int]:
+def write_deterministic_tar_gz(archive_path: Path, entries: dict[str, Path]) -> tuple[str, int]:
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{archive_path.name}.", suffix=".tmp", dir=str(archive_path.parent))
     tmp_path = Path(tmp_name)
@@ -174,15 +172,16 @@ def write_deterministic_tar_gz(archive_path: Path, entries: dict[str, bytes]) ->
             with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=FIXED_MTIME, compresslevel=9) as gz:
                 with tarfile.open(fileobj=gz, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
                     for name in sorted(entries):
-                        data = entries[name]
+                        path = entries[name]
                         ti = tarfile.TarInfo(name)
                         ti.type = tarfile.REGTYPE
                         ti.mode = FILE_MODE
-                        ti.size = len(data)
+                        ti.size = path.stat().st_size
                         ti.mtime = FIXED_MTIME
                         ti.uid = ti.gid = 0
                         ti.uname = ti.gname = ""
-                        tar.addfile(ti, fileobj=io.BytesIO(data))
+                        with path.open("rb") as source:
+                            tar.addfile(ti, fileobj=source)
         os.chmod(tmp_path, FILE_MODE)
         os.replace(tmp_path, archive_path)
     except Exception:
@@ -237,8 +236,8 @@ def main() -> int:
     files = []
     ordered_names = PACK_FILES + tuple(n for n in OPTIONAL_PACK_FILES if n in entries)
     for name in ordered_names:
-        data = entries[name]
-        files.append({"path": name, "size": len(data), "sha256": sha256_bytes(data)})
+        path = entries[name]
+        files.append({"path": name, "size": path.stat().st_size, "sha256": sha256_file(path)})
     manifest_name = f"{asset_id}-{args.version}.manifest.json"
     manifest_doc = {
         "schema_version": 1,

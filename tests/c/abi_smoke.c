@@ -206,16 +206,9 @@ int main(int argc, char **argv) {
     /* legacy v0.1 params struct is accepted and renders neutral */
     {
         zarya_tts_params_v01 legacy;
-        memset(&legacy, 0, sizeof(legacy));
-        legacy.struct_size = (uint32_t)sizeof(legacy);
-        legacy.rate = 1.0f;
-        legacy.pitch = 1.0f;
-        legacy.tone = 0.0f;
-        legacy.volume = 1.0f;
-        legacy.chunk_samples = 512;
-        legacy.jobs = 1;
+        if (zarya_tts_params_init_sized(&legacy, sizeof(legacy), 0) != ZARYA_TTS_OK) return 1;
         uint64_t h = 0;
-        if (sizeof(legacy) != 64) {
+        if (sizeof(legacy) != (sizeof(void *) == 8 ? 64 : 52)) {
             fprintf(stderr, "unexpected legacy size %zu\n", sizeof(legacy));
             return 1;
         }
@@ -244,7 +237,7 @@ int main(int argc, char **argv) {
         }
         zarya_tts_stream *bad = NULL;
         zarya_tts_params badp = params;
-        badp.struct_size = 68;
+        badp.struct_size = (uint32_t)sizeof(zarya_tts_params_v01) + 1;
         rc = zarya_tts_stream_new(engine, &badp, &bad);
         if (rc != ZARYA_TTS_ERR_INVALID) {
             fprintf(stderr, "partial struct_size rc=%d\n", rc);
