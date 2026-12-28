@@ -2,6 +2,7 @@ from collections import OrderedDict
 from pathlib import Path
 from queue import Empty, Queue
 from threading import RLock, Thread
+from unicodedata import normalize
 
 import config
 import nvwave
@@ -28,6 +29,18 @@ def speech_rate(percent):
     """Map the NVDA percentage to the calibrated voice rate multiplier."""
     legacy = 10 + 1.4 * max(0, min(100, percent))
     return 0.5 + legacy / 100 if legacy <= 50 else min(4.0, 1 + (legacy - 50) * 0.03)
+
+
+def speech_parts(text, spelling):
+    """Keep character navigation on the engine's isolated-symbol path."""
+    text = normalize("NFC", text).replace("\ufe0e", "").replace("\ufe0f", "")
+    if spelling:
+        yield from text
+    elif len(text) == 1:
+        yield text
+    elif text.strip():
+        # NVDA can surround a single item with whitespace in ordinary speech.
+        yield text.strip()
 
 
 class SynthDriver(Base):
@@ -106,10 +119,7 @@ class SynthDriver(Base):
         spelling = False
         for item in speechSequence:
             if isinstance(item, str):
-                texts = list(item) if spelling else [item]
-                for text in texts:
-                    if not text or (not spelling and not text.strip() and len(text) != 1):
-                        continue
+                for text in speech_parts(item, spelling):
                     parts.append((text, speech_rate(settings["rate"]),
                                   2 ** ((settings["pitch"] - 50) / 50),
                                   settings["volume"] / 100, self.variant))

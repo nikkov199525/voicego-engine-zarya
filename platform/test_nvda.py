@@ -93,11 +93,30 @@ for file in (map(Path, sys.argv[1:]) if sys.argv[1:] else (ROOT / "dist").glob("
                 print(engine, voice, len(synth._player.data), flush=True)
             char_mode = commands["CharacterModeCommand"]()
             char_mode.state = True
-            synth._player.data.clear()
-            done.clear()
-            synth.speak([char_mode, "Б? A@"])
-            assert done.wait(10)
-            assert len(synth._player.data) > 16000 and any(synth._player.data)
+            normal_mode = commands["CharacterModeCommand"]()
+            normal_mode.state = False
+
+            def render(sequence):
+                synth._player.data.clear()
+                done.clear()
+                synth.speak(sequence)
+                assert done.wait(10)
+                return bytes(synth._player.data)
+
+            synth.variant = "neutral"
+            for symbol in "БиЁйA?!.@9":
+                pcm = render([symbol])
+                assert any(pcm), symbol
+                assert render([" " + symbol + "  "]) == pcm, symbol
+                assert render([char_mode, symbol]) == pcm, symbol
+            for symbol in (" ", "\t", "\n", "\0"):
+                assert any(render([char_mode, symbol])), repr(symbol)
+            assert render(["  "]) == b""
+            assert render([char_mode, "Е\u0308и\u0306❤\ufe0f"]) == render([char_mode, "Ёй❤"])
+            symbols = "Б? A@"
+            expected = b"".join(render([symbol]) for symbol in symbols)
+            assert render([char_mode, symbols, normal_mode, "слово"]) == expected + render(["слово"])
+            print("NVDA character navigation passed", flush=True)
             synth.speak(["Проверка отмены. " * 100])
             synth.cancel()
             done.clear()
