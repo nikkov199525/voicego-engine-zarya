@@ -162,6 +162,9 @@ fn character_names_and_spell_mode() {
     assert_eq!(raw_one("/"), raw_one("слэш"));
     assert_eq!(raw_one("&"), raw_one("энд"));
     assert_eq!(raw_one("л"), raw_one("эль"));
+    assert_eq!(raw_one("и"), "#i#");
+    assert_eq!(raw_one("E"), "#i#");
+    assert_eq!(raw_one("^"), raw_one("циркумфле́кс"));
     assert_eq!(raw_one("$"), raw_one("знак до́ллара"));
     assert_eq!(raw_one("£"), raw_one("знак фу́нта"));
     assert_eq!(raw_one("="), raw_one("знак равно́"));
