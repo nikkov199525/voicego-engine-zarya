@@ -145,3 +145,21 @@ fn explicit_stress_large_numbers_and_percent() {
     assert_ne!(raw_one("18446744073709551616"), raw_one("0"));
     assert_eq!(raw_one("5 лет"), raw_one("пять лет"));
 }
+
+#[test]
+fn character_names_and_spell_mode() {
+    for c in "бйъьAqZ012!?.,:;@#₽%+-_()[]{}<>/∑π🙂\t\n ".chars() {
+        let spoken = raw_one(&c.to_string());
+        assert!(
+            spoken.starts_with('#') && spoken.len() > 2,
+            "{c:?} => {spoken:?}"
+        );
+    }
+    assert_eq!(raw_one("."), raw_one("то́чка"));
+    assert_eq!(raw_one("ъ"), raw_one("твёрдый знак"));
+    assert_eq!(raw_one("A"), raw_one("эй"));
+    assert_eq!(raw_one("❤\u{fe0f}"), raw_one("се́рдце"));
+    let spelling = zarya_tts::characters::spell_text("Б2?");
+    assert_eq!(spelling, "бэ, два, вопроси́тельный знак");
+    assert!(raw_lines(&spelling).len() == 1);
+}

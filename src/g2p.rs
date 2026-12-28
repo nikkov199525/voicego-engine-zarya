@@ -3045,6 +3045,16 @@ fn parse_numeric_at(text: &str, pos: usize) -> (TokKind, usize) {
 
 /// Convert normalized text into synthesis segments.
 pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
+    let mut visible = text
+        .chars()
+        .filter(|&c| !matches!(c, '\u{fe0e}' | '\u{fe0f}'));
+    let spoken;
+    let text = if let (Some(c), None) = (visible.next(), visible.next()) {
+        spoken = crate::characters::character_name(c);
+        spoken.as_str()
+    } else {
+        text
+    };
     let text = normalize_text(text);
     let text = expand_abbreviations(&text, dict);
     let mut segments: Vec<Segment> = Vec::new();
@@ -3126,6 +3136,31 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                 TokKind::Decimal { int, frac } => decimal_words(dict, int, &frac, &mut expanded),
             }
             for w in expanded {
+                let english_key = w.to_ascii_lowercase();
+                let spell_abbreviation = w.len() > 1
+                    && w.bytes().all(|b| b.is_ascii_alphabetic())
+                    && (english_key == "ctrl"
+                        || (!dict.words.contains_key(&english_key)
+                            && (w.bytes().all(|b| b.is_ascii_uppercase())
+                                || !english_key.bytes().any(|b| {
+                                    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+                                }))));
+                if spell_abbreviation {
+                    for (letter_index, letter) in w.chars().enumerate() {
+                        if letter_index > 0 {
+                            items.push(TargetItem::PauseMs(240));
+                        }
+                        let name = crate::english::letter_name(letter);
+                        let count = name.chars().count();
+                        for (i, sym) in name.chars().enumerate() {
+                            items.push(TargetItem::Phone(TargetPhone {
+                                sym: sym.to_string(),
+                                words_after: i + 1 == count,
+                            }));
+                        }
+                    }
+                    continue;
+                }
                 let prev = if w.eq_ignore_ascii_case("read")
                     && idx >= 2
                     && prev_surface
@@ -3209,17 +3244,6 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                 }
             }
             let word = &text[start..i];
-            if is_latin
-                && matches!(
-                    word.to_ascii_lowercase().as_str(),
-                    "ctrl" | "shift" | "alt" | "win"
-                )
-                && text[i..].trim_start().starts_with('+')
-            {
-                if let Some(last) = tokens.last_mut() {
-                    last.pause_after = last.pause_after.max(180);
-                }
-            }
             tokens.push(Tok {
                 kind: TokKind::Word(word.to_string()),
                 pause_after: 0,
@@ -3229,18 +3253,9 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
         i += c.len_utf8();
         match c {
             '+' => {
-                let hotkey = tokens.last().is_some_and(|t| {
-                    matches!(&t.kind,
-                    TokKind::Word(w) if w.bytes().any(|b| b.is_ascii_alphabetic()))
-                });
-                if hotkey {
-                    if let Some(last) = tokens.last_mut() {
-                        last.pause_after = last.pause_after.max(180);
-                    }
-                }
                 tokens.push(Tok {
                     kind: TokKind::Word("плюс".into()),
-                    pause_after: if hotkey { 180 } else { 0 },
+                    pause_after: 0,
                 });
             }
             '%' => {
@@ -3274,11 +3289,11 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                     .is_some_and(|n| n.is_ascii_alphabetic()) =>
             {
                 if let Some(last) = tokens.last_mut() {
-                    last.pause_after = last.pause_after.max(180);
+                    last.pause_after = last.pause_after.max(140);
                 }
                 tokens.push(Tok {
                     kind: TokKind::Word("точка".into()),
-                    pause_after: 220,
+                    pause_after: 140,
                 });
             }
             '…' => {
@@ -3290,7 +3305,7 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                 if !tokens.is_empty() {
                     let question = c == '?';
                     let exclaim = c == '!';
-                    let seg = build_segment(&mut tokens, dict, 500, question, exclaim);
+                    let seg = build_segment(&mut tokens, dict, 650, question, exclaim);
                     if !seg.items.is_empty() {
                         segments.push(seg);
                     }

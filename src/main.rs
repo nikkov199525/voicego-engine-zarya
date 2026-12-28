@@ -110,47 +110,7 @@ fn print_phones(text: &str, dict_path: Option<&str>) {
 
 fn dump_plan_cli(text: &str, dict_path: Option<&str>) {
     let dict = cli_dictionary(dict_path);
-    let segs = g2p::text_to_segments(text, &dict);
-    for (si, seg) in segs.iter().enumerate() {
-        let mut chars: Vec<char> = Vec::new();
-        let mut ends: Vec<u8> = Vec::new();
-        let flush = |chars: &mut Vec<char>, ends: &mut Vec<u8>, pause: Option<u32>| {
-            if chars.is_empty() {
-                return;
-            }
-            g2p::apply_voicing_chars(chars);
-            let raw: String = chars.iter().collect();
-            let bits: String = ends
-                .iter()
-                .map(|&b| if b != 0 { '1' } else { '0' })
-                .collect();
-            println!(
-                "P\t{}\t{}\t{}\t{}\t{}",
-                if seg.question { 1 } else { 0 },
-                if seg.exclaim { 1 } else { 0 },
-                pause.map(|p| p as i64).unwrap_or(-1),
-                raw,
-                bits
-            );
-            chars.clear();
-            ends.clear();
-        };
-        for item in &seg.items {
-            match item {
-                g2p::TargetItem::Phone(tp) => {
-                    if tp.sym != "#" && !tp.sym.is_empty() {
-                        if let Some(c) = tp.sym.chars().next() {
-                            chars.push(c);
-                            ends.push(if tp.words_after { 1 } else { 0 });
-                        }
-                    }
-                }
-                g2p::TargetItem::PauseMs(ms) => flush(&mut chars, &mut ends, Some(*ms)),
-            }
-        }
-        flush(&mut chars, &mut ends, None);
-        let _ = si;
-    }
+    print!("{}", zarya_tts::synth::dump_plan(text, &dict));
 }
 
 fn main() -> ExitCode {
@@ -161,6 +121,7 @@ fn main() -> ExitCode {
     let mut pack: Option<String> = None;
     let mut params = SynthParams::default();
     let mut print_phon = false;
+    let mut spell = false;
     let mut dump_plan = false;
     let mut list_presets = false;
     let mut stream_report = false;
@@ -296,6 +257,9 @@ fn main() -> ExitCode {
             "--print-phones" => {
                 print_phon = true;
             }
+            "--spell" => {
+                spell = true;
+            }
             "--dump-plan" => {
                 dump_plan = true;
             }
@@ -315,7 +279,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--help" | "-h" => {
-                println!("usage: zarya-tts --text TEXT|--text-file FILE [--out WAV] [--pack DIR] [--voice sonya] [--dict PATH] [--preset NAME|--persona NAME] [--list-presets] [--pitch-semitones ST] [--formant F] [--eq-low DB] [--eq-presence DB] [--eq-high DB] [--breath-db DB] [--pause-scale F] [--rate R] [--pitch P] [--tone T] [--volume V] [--chunk N] [--jobs N] [--stream] [--cancel-chunks N] [--print-phones] [--dump-plan] [--simd] [--version]");
+                println!("usage: zarya-tts --text TEXT|--text-file FILE [--out WAV] [--pack DIR] [--voice sonya] [--dict PATH] [--preset NAME|--persona NAME] [--list-presets] [--pitch-semitones ST] [--formant F] [--eq-low DB] [--eq-presence DB] [--eq-high DB] [--breath-db DB] [--pause-scale F] [--rate R] [--pitch P] [--tone T] [--volume V] [--chunk N] [--jobs N] [--stream] [--cancel-chunks N] [--print-phones] [--dump-plan] [--spell] [--simd] [--version]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -361,6 +325,9 @@ fn main() -> ExitCode {
     if text.is_empty() && !print_phon {
         eprintln!("no text provided");
         return ExitCode::from(2);
+    }
+    if spell {
+        text = zarya_tts::characters::spell_text(&text);
     }
     if print_phon {
         print_phones(&text, params.dict_path.as_deref());
