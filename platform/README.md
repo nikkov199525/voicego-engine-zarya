@@ -6,7 +6,7 @@ Build on Windows with Python 3.12+, Rust MSVC and the i686/x86_64 MSVC Rust targ
 
 ```powershell
 python platform/build.py --pack D:/projects/speech-engines/voices/sonya
-python platform/test_nvda.py dist/Zarya-1.2.0.nvda-addon
+python platform/test_nvda.py dist/Zarya-1.2.1.nvda-addon
 ```
 
 The add-on is written to dist. The test extracts it to a temporary directory, loads the real native DLL and simulates NVDA audio, notifications and cancellation. The driver supports character mode, indexes, breaks, pitch, volume, rate and personas. The rate control follows the reference scale near normal speech, with 40% corresponding to approximately 1.48x the engine's normal rate.
