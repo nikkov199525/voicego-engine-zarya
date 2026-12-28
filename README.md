@@ -118,7 +118,9 @@ formant spectral-envelope warp (pre-PSOLA, no added lookahead) → TD-PSOLA
 duration/F0 including preset `pitch_semitones` → envelope-shaped breath noise
 (on voiced regions) → three-band biquad EQ (low shelf ~200 Hz, presence peak
 ~3 kHz, high shelf ~5 kHz) → tone/gain and soft limiter → PCM chunks. Neutral
-rendering bypasses every style stage. All stages are deterministic and safe
+rendering bypasses the optional style effects and applies the voice's calibrated
+output gain. Isolated character names have an optional additional gain.
+All stages are deterministic and safe
 for streaming, cancellation and sentence-parallel synthesis; output peaks stay
 below full scale (`<= 0.99`, no hard clips).
 

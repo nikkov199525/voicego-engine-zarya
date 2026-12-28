@@ -27,7 +27,8 @@ Comments start with `#`; lines are `key<TAB>value`:
 | `sample_rate` | PCM sample rate in Hz, 8,000–96,000 | `22050` |
 | `channels` | PCM channel count (must be `1`) | `1` |
 | `sample_format` | PCM encoding (must be `s16le`) | `s16le` |
-| `output_gain` | calibrated linear output gain, 0.25–4.0 | `1.7` for Sonya, `1.0` otherwise |
+| `output_gain` | calibrated linear output gain, 0.25–4.0 | `1.904` for Sonya, `1.0` otherwise |
+| `character_gain` | additional gain for isolated character names, 0.5–2.0 | `1.16` for Sonya, `1.0` otherwise |
 | `version` | pack version string | `0.1.0` |
 
 Example:

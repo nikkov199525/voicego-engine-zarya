@@ -8,12 +8,12 @@ by key; new words are appended. Built-in files live in `dicts/`:
 | File | Purpose | Entries |
 |---|---|---:|
 | `ru_stress.tsv` | word stress lexicon | 4,039 |
-| `ru_stress_overlay.tsv` | common additions/fixes | 60 |
-| `ru_homographs.tsv` | context-sensitive stress rules | 211 |
+| `ru_stress_overlay.tsv` | common additions/fixes | 153 |
+| `ru_homographs.tsv` | context-sensitive stress rules | 241 |
 | `ru_abbreviations.tsv` | abbreviation expansions | 61 |
 | `ru_numbers.tsv` | Russian number forms | 109 |
 | `ru_pronunciation.tsv` | whole-word raw-phone exceptions | 8 |
-| `en_pronunciation.tsv` | English raw-phone pronunciation exceptions | curated |
+| `en_pronunciation.tsv` | English raw-phone pronunciation exceptions | 287 |
 
 ## Formats
 

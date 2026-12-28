@@ -109,6 +109,12 @@ fn embedded_pcm_with_odd_offset_has_exact_bounds() {
     assert!(SynthEngine::open_with_sample_range(&dir, file(), 37, len - 2).is_err());
     assert!(SynthEngine::open_with_sample_range(&dir, file(), 37, len + 1).is_err());
     assert!(SynthEngine::open_with_sample_range(&dir, file(), u64::MAX, len).is_err());
+    fs::write(
+        dir.join("meta.tsv"),
+        "name\ttest\nsample_rate\t22050\ncharacter_gain\tNaN\n",
+    )
+    .unwrap();
+    assert!(SynthEngine::open(&dir).is_err());
     drop((normal, embedded));
     fs::remove_dir_all(dir).unwrap();
 }

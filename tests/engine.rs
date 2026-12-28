@@ -107,6 +107,25 @@ fn character_navigation_and_long_continuous_stream() {
 }
 
 #[test]
+fn isolated_names_preserve_volume_and_tempo_controls() {
+    let Some(eng) = engine() else { return };
+    for symbol in ["а", "ы", "A", "B", "9", "?", "£", "❤\u{fe0f}"] {
+        let mut params = SynthParams::default();
+        let normal = eng.synthesize_vec(symbol, &params).unwrap();
+        params.volume = 0.0;
+        let muted = eng.synthesize_vec(symbol, &params).unwrap();
+        assert_eq!(muted.len(), normal.len());
+        assert!(muted.iter().all(|&v| v == 0));
+        params.volume = 1.0;
+        params.rate = 1.5;
+        let fast = eng.synthesize_vec(symbol, &params).unwrap();
+        assert!(fast.len() < normal.len(), "{symbol:?}");
+        assert_eq!(fast.first(), Some(&0));
+        assert_eq!(fast.last(), Some(&0));
+    }
+}
+
+#[test]
 fn streaming_matches_vec_and_chunks() {
     let Some(eng) = engine() else {
         return;

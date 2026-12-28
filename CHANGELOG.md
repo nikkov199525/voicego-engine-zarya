@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Calibrated isolated character names, articulation, pitch and level. The
+  optional `character_gain` metadata setting adjusts their playback level.
+- Refined English questions, short Russian questions, homograph recognition
+  and technical version identifiers, including leading zeroes.
 - Windows positional PCM reads and bounded embedded PCM ranges.
 - Russian and English mixed-text frontend, numeric and technical normalization,
   character navigation and explicit spelling, expanded pronunciation handling.
