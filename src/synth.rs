@@ -526,7 +526,10 @@ impl SynthEngine {
         if let Some(c) = single_symbol(text) {
             if c.is_ascii_alphanumeric() || matches!(c.to_lowercase().next(), Some('а'..='я' | 'ё'))
             {
-                params.rate = (params.rate * 0.88).max(0.4);
+                // The isolated vowel ы is sustained longer than other letter
+                // names; keep that distinction at every user speech rate.
+                let articulation = if matches!(c, 'ы' | 'Ы') { 0.60 } else { 0.88 };
+                params.rate = (params.rate * articulation).max(0.4);
                 params.pitch *= 0.94;
             } else {
                 params.pitch *= 0.94;
@@ -1223,6 +1226,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
     let character_contour = single_symbol(text).map(|c| {
         let name = crate::characters::character_name(c);
         if matches!(c.to_lowercase().next(), Some('а'..='я' | 'ё'))
+            && !matches!(c, 'ы' | 'Ы')
             && !name.contains(' ')
             && name.ends_with(['а', 'э', 'е', 'и', 'о', 'у', 'ы', 'ю', 'я', 'ё'])
         {
