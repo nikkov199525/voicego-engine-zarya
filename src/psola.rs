@@ -15,6 +15,7 @@ use crate::simd;
 pub struct JoinScratch {
     weights: Vec<f32>,
     mixed: Vec<i16>,
+    adjusted: Vec<i16>,
 }
 
 #[derive(Default)]
@@ -406,7 +407,47 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     if best_c < 0.55 {
         best_s = 0;
     }
-    let in_w = &seg[best_s..best_s + ov];
+    let incoming = &seg[best_s..];
+    // Match the level of strongly correlated voiced cycles across unit
+    // boundaries. Release the correction over the following two periods so
+    // the incoming unit retains its own dynamics.
+    let incoming = if periodic && best_c > 0.65 {
+        let period = p_head.round() as usize;
+        let length = (ov + 2 * period).min(incoming.len());
+        let measure = period.min(out.len()).min(incoming.len());
+        let outgoing_energy: f32 = out[out.len() - measure..]
+            .iter()
+            .map(|&s| f32::from(s).powi(2))
+            .sum();
+        let incoming_energy: f32 = incoming[..measure]
+            .iter()
+            .map(|&s| f32::from(s).powi(2))
+            .sum();
+        let floor = measure as f32 * 128.0f32.powi(2);
+        let peak = incoming[..length]
+            .iter()
+            .map(|&s| f32::from(s).abs())
+            .fold(1.0, f32::max);
+        let join_peak = out[out.len() - measure..]
+            .iter()
+            .map(|&s| f32::from(s).abs())
+            .fold(peak, f32::max);
+        let gain = ((outgoing_energy + floor) / (incoming_energy + floor))
+            .sqrt()
+            .clamp(0.75, 1.33)
+            .min(join_peak.min(32767.0) / peak);
+        sc.adjusted.clear();
+        sc.adjusted.extend_from_slice(incoming);
+        for (i, sample) in sc.adjusted[..length].iter_mut().enumerate() {
+            let t = i.saturating_sub(ov) as f32 / (length - ov).max(1) as f32;
+            let fade = 0.5 + 0.5 * (std::f32::consts::PI * t).cos();
+            *sample = (f32::from(*sample) * (1.0 + (gain - 1.0) * fade)).round() as i16;
+        }
+        sc.adjusted.as_slice()
+    } else {
+        incoming
+    };
+    let in_w = &incoming[..ov];
     sc.weights.clear();
     sc.weights.reserve(ov);
     let denom = (ov - 1).max(1) as f32;
@@ -438,7 +479,7 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     }
     out.truncate(start);
     out.extend_from_slice(&sc.mixed);
-    out.extend_from_slice(&seg[best_s + ov..]);
+    out.extend_from_slice(&incoming[ov..]);
 }
 
 /// Pitch-preserving waveform similarity overlap-add. The target length is
@@ -504,11 +545,38 @@ pub fn time_scale_into(x: &[i16], sr: u32, rate: f32, out: &mut Vec<i16>) {
                 }
             }
         }
+        let mut dot = 0.0f64;
+        let mut left_energy = 0.0f64;
+        let mut right_energy = 0.0f64;
+        let mut input_peak = 1.0f32;
+        let mut mixed_peak = 1.0f32;
         for i in 0..overlap {
+            let a = out[pos + i] as f32;
+            let b = x[best + i] as f32;
+            dot += f64::from(a) * f64::from(b);
+            left_energy += f64::from(a).powi(2);
+            right_energy += f64::from(b).powi(2);
+            input_peak = input_peak.max(a.abs()).max(b.abs());
             let t = i as f32 / (overlap - 1).max(1) as f32;
             let w = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
-            out[pos + i] =
-                (out[pos + i] as f32 * (1.0 - w) + x[best + i] as f32 * w).round() as i16;
+            let mix = a * (1.0 - w) + b * w;
+            mixed_peak = mixed_peak.max(mix.abs());
+            out[pos + i] = mix.round() as i16;
+        }
+        // A low-correlation overlap otherwise introduces a brief dip in
+        // loudness. Preserve the expected waveform energy through the join.
+        let correlation = (dot / (left_energy * right_energy + 1.0).sqrt()).clamp(0.0, 1.0) as f32;
+        let max_gain = (input_peak / mixed_peak).max(1.0);
+        if correlation < 0.85 && max_gain > 1.0 {
+            for i in 0..overlap {
+                let t = i as f32 / (overlap - 1).max(1) as f32;
+                let w = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                let gain = (1.0 - 2.0 * w * (1.0 - w) * (1.0 - correlation))
+                    .sqrt()
+                    .recip()
+                    .min(max_gain);
+                out[pos + i] = (out[pos + i] as f32 * gain).round() as i16;
+            }
         }
         out.extend_from_slice(&x[best + overlap..best + window]);
     }
@@ -790,11 +858,10 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
             t += hop;
         }
     }
-    // Measure the blend before quantizing. RMS compensation must not
-    // saturate the source peaks before the final gain stage.
+    // Measure the blend before quantizing. Preserve the local envelope of
+    // the source, compensating for uneven overlap energy on voiced cycles.
     sc.proc.clear();
     sc.proc.reserve(n);
-    let (mut e_in, mut e_out) = (0f64, 0f64);
     for i in 0..n {
         let dry = x[i] as f32;
         let w = sc.wsum[i];
@@ -805,19 +872,49 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
             dry
         };
         sc.proc.push(v);
-        e_in += (dry as f64).powi(2);
-        e_out += (v as f64).powi(2);
     }
-    if e_out > 1.0 && e_in > 1.0 {
-        let gain = ((e_in / e_out).sqrt() as f32).clamp(0.5, 2.0);
-        if (gain - 1.0).abs() > 0.01 {
-            for v in &mut sc.proc {
-                *v *= gain;
-            }
-        }
-    }
+    match_envelope(x, &mut sc.proc, &sc.vconf, sr, &mut sc.acc);
     out.resize(n, 0);
     crate::style::write_pcm(&mut sc.proc, out, sr, 32767.0);
+}
+
+fn match_envelope(
+    input: &[i16],
+    output: &mut [f32],
+    voiced: &[f32],
+    sr: u32,
+    gains: &mut Vec<f32>,
+) {
+    let n = input.len();
+    let radius = (sr as usize * 7 / 1000).max(2).min(n - 1);
+    let mut dry_sq: f64 = input[..=radius].iter().map(|&v| f64::from(v).powi(2)).sum();
+    let mut wet_sq: f64 = output[..=radius]
+        .iter()
+        .map(|&v| f64::from(v).powi(2))
+        .sum();
+    let noise_floor = (radius * 2 + 1) as f64 * 64.0 * 64.0;
+    gains.resize(n, 1.0);
+    for i in 0..n {
+        if i > 0 {
+            if i + radius < n {
+                dry_sq += f64::from(input[i + radius]).powi(2);
+                wet_sq += f64::from(output[i + radius]).powi(2);
+            }
+            if i > radius {
+                dry_sq -= f64::from(input[i - radius - 1]).powi(2);
+                wet_sq -= f64::from(output[i - radius - 1]).powi(2);
+            }
+        }
+        let ratio =
+            ((dry_sq.max(0.0) + noise_floor) / (wet_sq.max(0.0) + noise_floor)).sqrt() as f32;
+        gains[i] = 1.0 + voiced[i] * (ratio.clamp(0.65, 1.65) - 1.0);
+    }
+    let step = 1.0 - (-1.0 / (0.008 * sr as f32)).exp();
+    let mut smooth = gains[0];
+    for i in 0..n {
+        smooth += step * (gains[i] - smooth);
+        output[i] *= smooth;
+    }
 }
 
 /// Apply linear gain, spectral tilt and clamp; in-place.
@@ -863,6 +960,24 @@ mod tests {
         assert!(out.len() > 3800);
         let peak = out.iter().map(|&x| (x as i32).abs()).max().unwrap_or(0);
         assert!(peak < 20000 && peak > 8000, "peak {peak}");
+    }
+
+    #[test]
+    fn voiced_join_smooths_a_level_change() {
+        let sr = 22050;
+        let mut out = sine(2205, 200.0, sr as f32);
+        let incoming: Vec<_> = sine(2205, 200.0, sr as f32)
+            .into_iter()
+            .map(|s| s / 2)
+            .collect();
+        let mut scratch = JoinScratch::default();
+        join_segment(&mut out, &incoming, sr, false, &mut scratch);
+        let rms = |samples: &[i16]| {
+            (samples.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>() / samples.len() as f32)
+                .sqrt()
+        };
+        assert!(rms(&out[2205..2315]) > 1.15 * rms(&incoming[..110]));
+        assert_eq!(&out[out.len() - 300..], &incoming[incoming.len() - 300..]);
     }
 
     #[test]

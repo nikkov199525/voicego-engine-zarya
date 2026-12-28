@@ -135,6 +135,7 @@ Built-in dictionaries live in `dicts/*.tsv` and are overlaid by
 |---|---|
 | `ru_stress.tsv` | word stress lexicon |
 | `ru_stress_overlay.tsv` | common stress additions/fixes |
+| `en_stress.tsv` | primary accents in English phone sequences |
 | `ru_homographs.tsv` | context-sensitive stress rules |
 | `ru_abbreviations.tsv` | abbreviation expansions |
 | `ru_numbers.tsv` | Russian number forms |

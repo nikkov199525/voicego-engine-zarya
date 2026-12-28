@@ -33,6 +33,8 @@ def main():
     ap.add_argument('--max-click-factor', type=float, default=2.2)
     ap.add_argument('--max-click-extra', type=float, default=8.0)
     ap.add_argument('--max-shimmer-diff', type=float, default=0.10)
+    ap.add_argument('--max-own-peak', type=int, default=24000,
+                    help='maximum absolute S16 sample level in synthesized output')
     args = ap.parse_args()
 
     pairs = []
@@ -81,6 +83,9 @@ def main():
             shimmer_a=ca['shimmer'], shimmer_b=cb['shimmer'],
             samples_a=m['samples_a'], samples_b=m['samples_b'],
             rms_a=m['rms_a'], rms_b=m['rms_b'],
+            level_matched_dtw=m['level_matched_dtw'], level_delta_db=m['level_delta_db'],
+            peak_a=m['peak_a'], peak_b=m['peak_b'],
+            full_scale_a=m['full_scale_a'], full_scale_b=m['full_scale_b'],
             f0_paired_frames=fm['paired_voiced_frames'],
             voiced_a=fm['voiced_a'], voiced_b=fm['voiced_b'],
             roughness_a=ca['roughness_per_k'], roughness_b=cb['roughness_per_k'],
@@ -100,6 +105,8 @@ def main():
     for r in rows:
         check(r['samples_a'] > 0 and r['rms_a'] > 0,
               f"{os.path.basename(r['own'])} empty or silent output")
+        check(r['peak_a'] <= args.max_own_peak and r['full_scale_a'] == 0,
+              f"{os.path.basename(r['own'])} peak {r['peak_a']} exceeds headroom")
         check(r['f0_corr'] is not None and r['f0_mae_st'] is not None,
               f"{os.path.basename(r['own'])} insufficient paired voiced frames")
         check(abs(r['dur_ratio'] - 1.0) <= args.max_dur_dev_each,
@@ -131,6 +138,12 @@ def main():
         logband_mean=mean('logband_corr'), logband_min=min(r['logband_corr'] for r in rows),
         timeline_logband_mean=mean('timeline_logband_corr'),
         dtw_mean=mean('dtw'), dtw_max=max(r['dtw'] for r in rows),
+        level_matched_dtw_mean=mean('level_matched_dtw'),
+        level_delta_db_mean=mean('level_delta_db'),
+        peak_max=max(r['peak_a'] for r in rows),
+        peak_ref_max=max(r['peak_b'] for r in rows),
+        full_scale_samples=sum(r['full_scale_a'] for r in rows),
+        full_scale_ref_samples=sum(r['full_scale_b'] for r in rows),
         env_mean=mean('env_corr'),
         f0_corr_mean=f0_corr,
         timeline_f0_corr_mean=mean('timeline_f0_corr'),
