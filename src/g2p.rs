@@ -720,6 +720,19 @@ pub fn builtin_dictionary() -> Dictionary {
         "builtin:ru_numbers.tsv",
     )
     .expect("builtin number dictionary");
+    for (name, data) in [
+        (
+            "ru_pronunciation.tsv",
+            include_str!("../dicts/ru_pronunciation.tsv"),
+        ),
+        (
+            "en_pronunciation.tsv",
+            include_str!("../dicts/en_pronunciation.tsv"),
+        ),
+    ] {
+        d.load_typed_text(DictKind::Pronunciation, data, name)
+            .expect("builtin pronunciation dictionary");
+    }
     let stress: &[(&str, usize)] = &[
         // Reference phrases and common words (stress = 0-based vowel ordinal).
         ("привет", 1),
@@ -1104,11 +1117,15 @@ fn is_cyrillic_letter(c: char) -> bool {
 fn normalize_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        let lc = c.to_lowercase().next().unwrap_or(c);
-        // Normalize Latin lookalike? Keep only Cyrillic/digits/punct/space.
-        out.push(lc);
+        if c.is_ascii_alphabetic() {
+            out.push(c);
+        } else if c == '’' {
+            out.push('\'');
+        } else {
+            out.extend(c.to_lowercase());
+        }
     }
-    out.replace('ё', "ё")
+    out
 }
 
 fn is_month(w: &str) -> bool {
@@ -1406,12 +1423,33 @@ fn number_to_words(
             None => number_form(dict, "0", 0, "ноль"),
         }];
     }
-    let billions = n / 1_000_000_000;
+    let billions = (n / 1_000_000_000) % 1000;
     let millions = (n / 1_000_000) % 1000;
     let thousands = (n / 1000) % 1000;
     let units = n % 1000;
     let mut parts: Vec<String> = Vec::new();
 
+    for (scale, one, few, many) in [
+        (
+            1_000_000_000_000_000_000,
+            "квинтиллион",
+            "квинтиллиона",
+            "квинтиллионов",
+        ),
+        (
+            1_000_000_000_000_000,
+            "квадриллион",
+            "квадриллиона",
+            "квадриллионов",
+        ),
+        (1_000_000_000_000, "триллион", "триллиона", "триллионов"),
+    ] {
+        let group = (n / scale) % 1000;
+        if group != 0 {
+            parts.extend(cardinal_triplet(dict, group as u32, false));
+            parts.push(scale_word(dict, &scale.to_string(), group, one, few, many));
+        }
+    }
     if billions > 0 {
         parts.extend(cardinal_triplet(dict, billions as u32, false));
         parts.push(scale_word(
@@ -1436,7 +1474,7 @@ fn number_to_words(
     }
     if thousands > 0 {
         if let Some(form) = ordinal {
-            if units == 0 && millions == 0 && billions == 0 {
+            if units == 0 && n < 1_000_000 {
                 // Ordinal thousands: 1000 -> тысячный, 2000 -> двухтысячный,
                 // 24 000 -> fallback "двадцать четыре тысячи" + adjectival form.
                 let key = format!("ord_{}", thousands as u64 * 1000);
@@ -1473,7 +1511,7 @@ fn number_to_words(
             parts.extend(cardinal_triplet(dict, units as u32, feminine_one_two));
         }
     } else if let Some(form) = ordinal {
-        if thousands == 0 && millions == 0 && billions == 0 {
+        if n < 1000 {
             parts.push(ordinal_form_word(
                 dict,
                 "ord_0",
@@ -1989,7 +2027,7 @@ fn needs_ordinal_context(prev: Option<&str>, next: Option<&str>) -> bool {
         return false;
     };
     let w = word_lower_cyr(n);
-    is_month(&w) || year_form_for_next(&w, None).is_some()
+    is_month(&w) || matches!(w.as_str(), "году" | "годе" | "веке" | "веку")
 }
 
 // ---------------------------------------------------------------------------
@@ -2325,9 +2363,44 @@ fn word_to_phones_ctx(
     prev: Option<&str>,
     next: Option<&str>,
 ) -> Vec<(String, bool)> {
-    let lw = word.to_lowercase();
+    fn raw_sequence(s: &str) -> Vec<(String, bool)> {
+        let n = s.chars().count();
+        s.chars()
+            .enumerate()
+            .map(|(i, c)| (c.to_string(), i + 1 == n))
+            .collect()
+    }
+    let mut vowel_count = 0usize;
+    let mut marked_stress = None;
+    let lw: String = word
+        .to_lowercase()
+        .chars()
+        .filter(|&c| {
+            if c == '\u{301}' {
+                marked_stress = vowel_count.checked_sub(1);
+                return false;
+            }
+            vowel_count += usize::from(is_vowel_char(c));
+            true
+        })
+        .collect();
+    let latin = lw.chars().any(|c| c.is_ascii_alphabetic());
+    if latin && lw.len() == 1 && prev == Some("плюс") {
+        return raw_sequence(crate::english::letter_name(lw.chars().next().unwrap()));
+    }
+    if latin
+        && lw == "read"
+        && prev.is_some_and(|p| {
+            matches!(
+                p.to_ascii_lowercase().as_str(),
+                "yesterday" | "already" | "have" | "has" | "had"
+            )
+        })
+    {
+        return raw_sequence("REd");
+    }
     if let Some(e) = dict.words.get(&lw) {
-        if let Some(ph) = &e.phones {
+        if let Some(ph) = e.phones.as_ref().filter(|_| marked_stress.is_none()) {
             let n = ph.len();
             return ph
                 .iter()
@@ -2335,6 +2408,9 @@ fn word_to_phones_ctx(
                 .map(|(i, p)| (p.clone(), i + 1 == n))
                 .collect();
         }
+    }
+    if latin {
+        return raw_sequence(&crate::english::fallback(word));
     }
     let fixed_opt: Option<&str> = match lw.as_str() {
         "что" => Some("Sto"),
@@ -2356,7 +2432,7 @@ fn word_to_phones_ctx(
             .map(|(i, c)| (c.to_string(), i + 1 == n))
             .collect();
     }
-    let homograph = resolve_homograph_stress(&lw, prev, next, dict);
+    let homograph = marked_stress.or_else(|| resolve_homograph_stress(&lw, prev, next, dict));
     let stress = stress_of_word_ctx(&lw, dict, homograph).unwrap_or(0);
     let mut w: String = lw.clone();
     let exc: [&str; 7] = [
@@ -2732,7 +2808,11 @@ fn expand_abbreviations(text: &str, dict: &Dictionary) -> String {
         let mut matched: Option<(usize, &str, &str)> = None;
         if boundary_before {
             for (key, expansion) in &keys {
-                if key.is_empty() || !text[i..].starts_with(key) {
+                if key.is_empty()
+                    || !text
+                        .get(i..i + key.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(key))
+                {
                     continue;
                 }
                 let end = i + key.len();
@@ -2764,6 +2844,7 @@ fn expand_abbreviations(text: &str, dict: &Dictionary) -> String {
 #[derive(Clone, Debug)]
 enum TokKind {
     Word(String),
+    Digits(String),
     Number {
         value: u64,
         suffix: Option<OrdSuffix>,
@@ -2804,8 +2885,29 @@ fn parse_numeric_at(text: &str, pos: usize) -> (TokKind, usize) {
     while p < b.len() && b[p].is_ascii_digit() {
         p += 1;
     }
-    let a_str = &text[pos..p];
-    let a_val: u64 = a_str.parse().unwrap_or(0);
+    let mut digits = text[pos..p].to_string();
+    if digits.len() <= 3 {
+        while let Some(separator) = text[p..].chars().next() {
+            if !matches!(separator, ' ' | '\u{a0}' | '\u{202f}') {
+                break;
+            }
+            let start = p + separator.len_utf8();
+            let end = start + 3;
+            if !text
+                .get(start..end)
+                .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                || b.get(end).is_some_and(|b| b.is_ascii_digit())
+            {
+                break;
+            }
+            digits.push_str(&text[start..end]);
+            p = end;
+        }
+    }
+    let a_str = digits.as_str();
+    let Ok(a_val) = a_str.parse::<u64>() else {
+        return (TokKind::Digits(digits), p);
+    };
     // Clock: H:MM or H:MM:SS (validated ranges; otherwise punctuation wins).
     if p + 1 < b.len() && b[p] == b':' && b[p + 1].is_ascii_digit() {
         let m_start = p + 1;
@@ -2981,8 +3083,18 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
             let mut expanded: Vec<String> = Vec::new();
             match kind {
                 TokKind::Word(w) => expanded.push(w),
+                TokKind::Digits(digits) => {
+                    for d in digits.bytes() {
+                        expanded.push(units_word(dict, (d - b'0') as u32, false));
+                    }
+                }
                 TokKind::Number { value, suffix } => {
+                    let dated_year = (1000..=9999).contains(&value)
+                        && next_word
+                            .as_deref()
+                            .is_some_and(|w| matches!(w, "год" | "года" | "годом"));
                     let ordinal = if suffix.is_some()
+                        || dated_year
                         || needs_ordinal_context(prev_word.as_deref(), next_word.as_deref())
                     {
                         Some(select_ordinal_form(
@@ -2996,6 +3108,16 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                     let fem = ends_feminine_noun(next_word.as_deref(), value);
                     expanded.extend(number_to_words(dict, value, ordinal, fem));
                 }
+                TokKind::Clock { h, m, s } if matches!(prev_word.as_deref(), Some("в" | "во")) =>
+                {
+                    expanded.extend(number_to_words(dict, h as u64, None, false));
+                    for field in std::iter::once(m).chain(s) {
+                        if field < 10 {
+                            expanded.push(units_word(dict, 0, false));
+                        }
+                        expanded.extend(number_to_words(dict, field as u64, None, false));
+                    }
+                }
                 TokKind::Clock { h, m, s } => clock_words(dict, h, m, s, &mut expanded),
                 TokKind::Date { day, month, year } => {
                     let form = date_day_form(prev_word.as_deref());
@@ -3004,14 +3126,26 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                 TokKind::Decimal { int, frac } => decimal_words(dict, int, &frac, &mut expanded),
             }
             for w in expanded {
-                let ph =
-                    word_to_phones_ctx(&w, dict, prev_surface.as_deref(), next_surface.as_deref());
+                let prev = if w.eq_ignore_ascii_case("read")
+                    && idx >= 2
+                    && prev_surface
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("i"))
+                    && tok_surface(&tokens[idx - 2].kind)
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("yesterday"))
+                {
+                    Some("yesterday")
+                } else {
+                    prev_surface.as_deref()
+                };
+                let ph = word_to_phones_ctx(&w, dict, prev, next_surface.as_deref());
                 let n = ph.len();
                 for (pi, (sym, wb)) in ph.into_iter().enumerate() {
                     let last = pi + 1 == n;
                     items.push(TargetItem::Phone(TargetPhone {
                         sym,
-                        words_after: wb && (last || !wb),
+                        words_after: wb && last,
                     }));
                 }
             }
@@ -3041,14 +3175,18 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
             i = next;
             continue;
         }
-        if is_cyrillic_letter(c) {
+        if is_cyrillic_letter(c) || c.is_ascii_alphabetic() {
             let start = i;
+            let is_latin = c.is_ascii_alphabetic();
             i += c.len_utf8();
             while i < bytes.len() {
                 let nc = text[i..].chars().next().unwrap();
-                if is_cyrillic_letter(nc) {
+                if is_latin && nc.is_ascii_alphabetic()
+                    || !is_latin && (is_cyrillic_letter(nc) || nc == '\u{301}')
+                {
                     i += nc.len_utf8();
-                } else if nc == '-'
+                } else if !is_latin
+                    && nc == '-'
                     && text[i + 1..]
                         .chars()
                         .next()
@@ -3058,18 +3196,64 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                     i += 1;
                     let hc = text[i..].chars().next().unwrap();
                     i += hc.len_utf8();
+                } else if is_latin
+                    && nc == '\''
+                    && text[i + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                {
+                    i += 1;
                 } else {
                     break;
                 }
             }
+            let word = &text[start..i];
+            if is_latin
+                && matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "ctrl" | "shift" | "alt" | "win"
+                )
+                && text[i..].trim_start().starts_with('+')
+            {
+                if let Some(last) = tokens.last_mut() {
+                    last.pause_after = last.pause_after.max(180);
+                }
+            }
             tokens.push(Tok {
-                kind: TokKind::Word(text[start..i].to_string()),
+                kind: TokKind::Word(word.to_string()),
                 pause_after: 0,
             });
             continue;
         }
         i += c.len_utf8();
         match c {
+            '+' => {
+                let hotkey = tokens.last().is_some_and(|t| {
+                    matches!(&t.kind,
+                    TokKind::Word(w) if w.bytes().any(|b| b.is_ascii_alphabetic()))
+                });
+                if hotkey {
+                    if let Some(last) = tokens.last_mut() {
+                        last.pause_after = last.pause_after.max(180);
+                    }
+                }
+                tokens.push(Tok {
+                    kind: TokKind::Word("плюс".into()),
+                    pause_after: if hotkey { 180 } else { 0 },
+                });
+            }
+            '%' => {
+                let value = match tokens.last().map(|t| &t.kind) {
+                    Some(TokKind::Number { value, .. }) => *value,
+                    _ => 5,
+                };
+                let word = scale_word(dict, "percent", value, "процент", "процента", "процентов");
+                tokens.push(Tok {
+                    kind: TokKind::Word(word),
+                    pause_after: 0,
+                });
+            }
             ',' | ';' | ':' => {
                 if let Some(last) = tokens.last_mut() {
                     last.pause_after = last.pause_after.max(140);
@@ -3080,7 +3264,29 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                     last.pause_after = last.pause_after.max(260);
                 }
             }
-            '.' | '!' | '?' | '…' => {
+            '.' if text[..i - 1]
+                .chars()
+                .next_back()
+                .is_some_and(|p| p.is_ascii_alphabetic())
+                && text[i..]
+                    .chars()
+                    .next()
+                    .is_some_and(|n| n.is_ascii_alphabetic()) =>
+            {
+                if let Some(last) = tokens.last_mut() {
+                    last.pause_after = last.pause_after.max(180);
+                }
+                tokens.push(Tok {
+                    kind: TokKind::Word("точка".into()),
+                    pause_after: 220,
+                });
+            }
+            '…' => {
+                if let Some(last) = tokens.last_mut() {
+                    last.pause_after = last.pause_after.max(100);
+                }
+            }
+            '.' | '!' | '?' => {
                 if !tokens.is_empty() {
                     let question = c == '?';
                     let exclaim = c == '!';

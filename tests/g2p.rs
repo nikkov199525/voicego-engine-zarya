@@ -121,3 +121,27 @@ fn numbers_abbreviations_and_hyphen() {
 fn voicing_assimilation_raw() {
     assert_eq!(raw_one("в кафе"), "#fkaF$#");
 }
+
+#[test]
+fn english_and_mixed_text_preserve_words() {
+    assert_eq!(raw_one("Hello"), "#x$Lou#");
+    assert_eq!(raw_one("read"), "#Rit#");
+    assert!(raw_one("Yesterday I read").ends_with("REt#"));
+    let mixed = raw_one("Откройте Settings и выберите Sound");
+    assert!(mixed.contains("sEt$ngz"));
+    assert!(mixed.ends_with("saunt#"));
+    assert!(raw_one("Ctrl+S").contains("Es"));
+    assert!(raw_one("README.md").contains("toQk"));
+    assert!(raw_one("Keyboard firmware").len() > 10);
+    assert!(raw_one("HTTP").len() > 6);
+}
+
+#[test]
+fn explicit_stress_large_numbers_and_percent() {
+    assert_ne!(raw_one("за́мок"), raw_one("замо́к"));
+    assert_eq!(raw_one("1 234"), raw_one("1234"));
+    assert_eq!(raw_one("1\u{202f}234"), raw_one("1234"));
+    assert_ne!(raw_one("15%"), raw_one("15"));
+    assert_ne!(raw_one("18446744073709551616"), raw_one("0"));
+    assert_eq!(raw_one("5 лет"), raw_one("пять лет"));
+}

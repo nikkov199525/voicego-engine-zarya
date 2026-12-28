@@ -61,6 +61,20 @@ fn open_samples_file_and_validate_offset() {
 }
 
 #[test]
+fn latin_and_mixed_sentences_produce_audio() {
+    let Some(eng) = engine() else { return };
+    for text in [
+        "Hello, how are you today?",
+        "Откройте Settings и выберите Sound.",
+        "Press Ctrl+S.",
+    ] {
+        let pcm = eng.synthesize_vec(text, &SynthParams::default()).unwrap();
+        assert!(pcm.len() > 10_000, "{text}: {}", pcm.len());
+        assert!(pcm.iter().any(|&v| v.unsigned_abs() > 1000), "{text}");
+    }
+}
+
+#[test]
 fn streaming_matches_vec_and_chunks() {
     let Some(eng) = engine() else {
         return;

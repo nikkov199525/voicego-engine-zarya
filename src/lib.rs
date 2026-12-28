@@ -5,6 +5,7 @@
 //! [`synth::SynthParams`], [`synth::SynthError`] and the stable C ABI in
 //! `ffi` (`zarya_tts_*`).
 
+mod english;
 pub mod ffi;
 pub mod g2p;
 pub mod psola;

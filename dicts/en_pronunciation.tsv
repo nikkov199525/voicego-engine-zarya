@@ -1,0 +1,188 @@
+# English words mapped to the existing Russian phone inventory.
+# Pronunciations are approximate, with stressed and reduced vowel variants.
+a	@
+i	a j
+an	@ n
+the	z @
+of	@ v
+to	t u
+in	i n
+on	o n
+and	@ n d
+or	o r
+is	i z
+are	a r
+am	E m
+be	B i
+been	B i n
+was	v o z
+were	v E r
+you	j u
+your	j o r
+we	v i
+our	a u r
+they	z e j
+their	z E r
+this	z i s
+that	z E t
+these	z i z
+those	z o u z
+he	x i
+she	S i
+it	i t
+its	i t s
+with	v i s
+for	f o r
+from	f r o m
+not	n o t
+no	n o u
+yes	j e s
+hello	x $ L o u
+hi	x a j
+good	g u d
+morning	m o r n $ n g
+afternoon	a f t @ r n u n
+evening	i v n $ n g
+night	n a j t
+how	x a u
+today	t @ d e j
+tomorrow	t @ m o r o u
+yesterday	j e s t @ r d e j
+please	P L i z
+thank	s E n k
+thanks	s E n k s
+sorry	s o r i
+excuse	$ k s K j u z
+welcome	v E l k @ m
+name	n e j m
+open	o u p @ n
+close	k l o u z
+file	f a j l
+folder	f o u l d @ r
+press	p r E s
+enter	E n t @ r
+return	R $ t E r n
+escape	$ s k e j p
+delete	D $ L i t
+insert	i n s E r t
+backspace	b E k s p e j s
+space	s p e j s
+shift	S i f t
+tab	t E b
+ctrl	k @ n t r o u l
+control	k @ n t r o u l
+alt	o l t
+windows	v i n d @ u z
+android	E n d r o j d
+settings	s E t $ n g z
+sound	s a u n d
+screen	s k r i n
+reader	R i d @ r
+read	R i d
+write	r a j t
+book	b u k
+every	E v R i
+day	d e j
+again	@ g E n
+quick	k v i k
+brown	b r a u n
+fox	f o k s
+jumps	d Z a m p s
+over	o u v @ r
+lazy	L e j z i
+dog	d o g
+cat	k E t
+readme	R i d M i
+github	g i t x a b
+pro	p r o u
+build	b i l d
+version	v E r Z @ n
+download	d a u n l o u d
+upload	a p l o u d
+keyboard	K i b o r d
+button	b a t @ n
+menu	m E n j u
+list	L i s t
+select	s $ L E k t
+selected	s $ L E k t $ d
+search	s E r Q
+save	s e j v
+cancel	k E n s @ l
+exit	E g z i t
+start	s t a r t
+stop	s t o p
+pause	p o z
+play	p L e j
+next	n E k s t
+previous	p r i v i @ s
+volume	v o l j u m
+speech	s P i Q
+voice	v o j s
+rate	r e j t
+pitch	P i Q
+language	L E n g v $ d Z
+english	i n g l $ S
+russian	r a S @ n
+text	t E k s t
+message	m E s $ d Z
+error	E r @ r
+warning	v o r n $ n g
+information	i n f @ r m e j S @ n
+computer	k @ m P j u t @ r
+internet	i n t @ r n E t
+website	v E b s a j t
+browser	b r a u z @ r
+update	a p d e j t
+install	i n s t o l
+application	E p L $ k e j S @ n
+app	E p
+notification	n o u t $ f $ k e j S @ n
+success	s @ k s E s
+failed	f e j l d
+true	t r u
+false	f o l s
+one	v a n
+two	t u
+three	s r i
+four	f o r
+five	f a j v
+six	s i k s
+seven	s E v @ n
+eight	e j t
+nine	n a j n
+ten	t E n
+zero	z i r o u
+don't	d o u n t
+can't	k E n t
+it's	i t s
+i'm	a j m
+you're	j u r
+i'll	a j l
+we're	v i r
+should	S u d
+would	v u d
+could	k u d
+can	k E n
+will	v i l
+have	x E v
+has	x E z
+had	x E d
+do	d u
+does	d a z
+did	d i d
+what	v o t
+where	v E r
+when	v E n
+why	v a j
+which	v i Q
+who	x u
+there	z E r
+here	x i r
+new	n j u
+old	o u l d
+first	f E r s t
+last	l a s t
+time	t a j m
+now	n a u
+work	v E r k
+world	v E r l d
