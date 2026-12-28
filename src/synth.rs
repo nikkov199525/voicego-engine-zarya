@@ -140,10 +140,11 @@ pub struct VoicePack {
     pub presets: PresetTable,
     pub unitdb: UnitDb,
     samples: File,
+    samples_offset: u64,
 }
 
 impl VoicePack {
-    fn open(dir: &Path) -> Result<Self, SynthError> {
+    fn open(dir: &Path, samples: File, samples_offset: u64) -> Result<Self, SynthError> {
         let meta_path = dir.join("meta.tsv");
         let meta_text = std::fs::read_to_string(&meta_path)
             .map_err(|e| SynthError::Io(format!("read {}: {e}", meta_path.display())))?;
@@ -185,9 +186,6 @@ impl VoicePack {
         }
         let unitdb_path = dir.join("unitdb.dat");
         let unitdb = UnitDb::load(&unitdb_path).map_err(|e| SynthError::Io(e))?;
-        let samples_path = dir.join("samples.pcm");
-        let samples = File::open(&samples_path)
-            .map_err(|e| SynthError::Io(format!("open {}: {e}", samples_path.display())))?;
         let presets = PresetTable::load_pack(dir).map_err(SynthError::Synth)?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -198,29 +196,40 @@ impl VoicePack {
             presets,
             unitdb,
             samples,
+            samples_offset,
         })
     }
 
-    #[cfg(unix)]
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), SynthError> {
+        #[cfg(unix)]
         use std::os::unix::fs::FileExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::FileExt;
+        let offset = self
+            .samples_offset
+            .checked_add(offset)
+            .ok_or_else(|| SynthError::Invalid("PCM byte offset overflow".into()))?;
+        offset
+            .checked_add(dst.len() as u64)
+            .ok_or_else(|| SynthError::Invalid("PCM byte range overflow".into()))?;
         let mut done = 0usize;
         while done < dst.len() {
-            let n = self
+            #[cfg(unix)]
+            let read = self.samples.read_at(&mut dst[done..], offset + done as u64);
+            #[cfg(windows)]
+            let read = self
                 .samples
-                .read_at(&mut dst[done..], offset + done as u64)
-                .map_err(|e| SynthError::Io(format!("corpus read: {e}")))?;
+                .seek_read(&mut dst[done..], offset + done as u64);
+            let n = match read {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result.map_err(|e| SynthError::Io(format!("corpus read: {e}")))?,
+            };
             if n == 0 {
                 return Err(SynthError::Io("corpus read past end of samples.pcm".into()));
             }
             done += n;
         }
         Ok(())
-    }
-
-    #[cfg(not(unix))]
-    fn read_at(&self, _offset: u64, _dst: &mut [u8]) -> Result<(), SynthError> {
-        Err(SynthError::Io("only Unix pread supported".into()))
     }
 
     fn fill_unit(
@@ -256,7 +265,26 @@ pub struct SynthEngine {
 
 impl SynthEngine {
     pub fn open(pack_dir: &Path) -> Result<Self, SynthError> {
-        let pack = VoicePack::open(pack_dir)?;
+        let samples_path = pack_dir.join("samples.pcm");
+        let samples = File::open(&samples_path)
+            .map_err(|e| SynthError::Io(format!("open {}: {e}", samples_path.display())))?;
+        Self::open_with_samples(pack_dir, samples, 0)
+    }
+
+    /// Open a PCM stream embedded at a byte offset inside an existing file.
+    pub fn open_with_samples(
+        pack_dir: &Path,
+        samples: File,
+        offset: u64,
+    ) -> Result<Self, SynthError> {
+        let len = samples
+            .metadata()
+            .map_err(|e| SynthError::Io(format!("corpus metadata: {e}")))?
+            .len();
+        if offset > len {
+            return Err(SynthError::Invalid("PCM offset past end of file".into()));
+        }
+        let pack = VoicePack::open(pack_dir, samples, offset)?;
         let mut dict = g2p::builtin_dictionary();
         if let Ok(dir) = std::env::var("ZARYA_DICT_DIR") {
             if !dir.is_empty() {

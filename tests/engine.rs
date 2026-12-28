@@ -42,6 +42,25 @@ fn pack_metadata_and_smoke() {
 }
 
 #[test]
+fn open_samples_file_and_validate_offset() {
+    let Some(dir) = pack_dir() else {
+        return;
+    };
+    let file = std::fs::File::open(dir.join("samples.pcm")).unwrap();
+    let engine = SynthEngine::open_with_samples(&dir, file.try_clone().unwrap(), 0).unwrap();
+    let standard = SynthEngine::open(&dir).unwrap();
+    let params = SynthParams::default();
+    assert_eq!(
+        engine.synthesize_vec("Проверка", &params).unwrap(),
+        standard.synthesize_vec("Проверка", &params).unwrap()
+    );
+    assert!(matches!(
+        SynthEngine::open_with_samples(&dir, file, u64::MAX),
+        Err(SynthError::Invalid(_))
+    ));
+}
+
+#[test]
 fn streaming_matches_vec_and_chunks() {
     let Some(eng) = engine() else {
         return;
