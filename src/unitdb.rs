@@ -6,7 +6,8 @@
 //!   nD keys + offsets (right-half context index)
 //!   nF candidate ids (right half)
 //!   nrec records: rec10 (10 feature bytes each), aligned rec20 (20 bytes:
-//!   start/dur/flag and padding). Context key = 89*(89*code(left)+code(cur))+code(right).
+//!   start/dur/flag and edge features), optional join and context tables.
+//! Context key = 89*(89*code(left)+code(cur))+code(right).
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rec {
@@ -29,6 +30,8 @@ pub struct UnitDb {
     f_off: usize,
     rec10_off: usize,
     rec20_off: usize,
+    join_offset: Option<usize>,
+    contexts: Vec<ContextCosts>,
     pub nrec: usize,
 }
 
@@ -40,6 +43,126 @@ const RECORD_FEATURE_BYTES: usize = 10;
 const RECORD_BYTES: usize = 20;
 const LEGACY_HEADER_LENGTH_FIELD: usize = 4 + 8 + 8;
 const LEGACY_SYNTHETIC_HEADER_BYTES: usize = 144;
+
+const HALF_LISTS: usize = WILDCARD as usize * 2;
+const SPECTRAL_CODES: usize = 128;
+const BANDS: usize = 3;
+const MATRIX_SIZE: usize = SPECTRAL_CODES * SPECTRAL_CODES;
+const PHONE_COUNT: usize = crate::g2p::RAW_PHONE_ALPHABET.len();
+const CONTEXT_FIELDS: usize = 4;
+
+/// A separate phone clustering is used for each neighbour of each half.
+/// The symmetric table stores its upper triangle including the diagonal.
+struct ContextCosts {
+    start: usize,
+    classes: usize,
+    count: usize,
+}
+
+fn aligned(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn parse_contexts(data: &[u8], mut start: usize) -> Option<Vec<ContextCosts>> {
+    let count = PHONE_COUNT * CONTEXT_FIELDS * 2;
+    let mut result = Vec::with_capacity(count);
+    for _ in 0..count {
+        // The row offsets uniquely identify the order of the triangle.
+        // Capacity and cluster assignments vary by voice and neighbour.
+        let mut found = None;
+        for n in 1..=PHONE_COUNT {
+            let classes = start.checked_add(aligned(n * (n + 1)))?;
+            let rows = classes.checked_add(aligned(PHONE_COUNT))?;
+            let Some(indices) = data.get(rows..rows.checked_add(aligned(n * 2))?) else {
+                break;
+            };
+            if indices[..2] != [0, 0]
+                || !indices.chunks_exact(2).take(n).enumerate().all(|(i, v)| {
+                    usize::from(u16::from_le_bytes([v[0], v[1]])) == i * (2 * n - i - 1) / 2
+                })
+                || data[classes..classes + PHONE_COUNT].iter().copied().max()? as usize != n - 1
+            {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((
+                ContextCosts {
+                    start,
+                    classes,
+                    count: n,
+                },
+                rows + indices.len(),
+            ));
+        }
+        let (table, next) = found?;
+        result.push(table);
+        start = next;
+    }
+    Some(result)
+}
+
+/// Two short spectral observations on each side of a half-unit, followed by
+/// the pitch codes at its entrance and exit. Zero pitch denotes unvoiced audio.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Edges {
+    pub frames: [[u8; BANDS]; 4],
+    pub pitch: [u8; 2],
+}
+
+pub(crate) struct JoinTables<'a>(&'a [u8]);
+
+impl JoinTables<'_> {
+    pub fn distance(&self, left: &Edges, right: &Edges) -> u32 {
+        let mut total = 0;
+        for band in 0..BANDS {
+            let cost = |a: u8, b: u8| {
+                u32::from(
+                    self.0[band * MATRIX_SIZE + usize::from(a) * SPECTRAL_CODES + usize::from(b)],
+                )
+            };
+            let [_, _, a, b] = left.frames;
+            let [c, d, _, _] = right.frames;
+            // Emphasize the two observations immediately next to the cut,
+            // then compare their time neighbours to detect changing spectra.
+            total += 2 * cost(a[band], d[band]) + cost(b[band], d[band]) + cost(a[band], c[band]);
+        }
+        total
+    }
+}
+
+/// Extra tables are optional. Recognize them by the complete per-symbol
+/// index and the shape of the embedded distance matrices.
+fn join_table_offset(trailer: &[u8], records: usize) -> Option<usize> {
+    let start = HALF_LISTS * (std::mem::size_of::<u32>() + std::mem::size_of::<u16>());
+    let tables = trailer.get(start..start + BANDS * MATRIX_SIZE)?;
+    let mut next = 0;
+    for i in 0..HALF_LISTS {
+        let offset = u32_at(trailer, i * 4).ok()? as usize;
+        let pos = HALF_LISTS * 4 + i * 2;
+        let len = usize::from(u16::from_le_bytes([trailer[pos], trailer[pos + 1]]));
+        if len != 0 {
+            if offset != next {
+                return None;
+            }
+            next = next.checked_add(len)?;
+        }
+    }
+    if next != records || next == 0 || tables.iter().all(|&x| x == 0) {
+        return None;
+    }
+    for matrix in tables.chunks_exact(MATRIX_SIZE) {
+        for i in 0..SPECTRAL_CODES {
+            for j in 0..i {
+                if matrix[i * SPECTRAL_CODES + j] != matrix[j * SPECTRAL_CODES + i] {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(start)
+}
 
 struct Index {
     keys: Vec<u32>,
@@ -273,6 +396,11 @@ impl UnitDb {
                 return Err("unitdb candidate refers to an absent record".into());
             }
         }
+        let end = rec20_off + nrec * RECORD_BYTES;
+        let join_offset = join_table_offset(&data[end..], nrec).map(|p| end + p);
+        let contexts = join_offset
+            .and_then(|offset| parse_contexts(&data, offset + BANDS * MATRIX_SIZE))
+            .unwrap_or_default();
         Ok(Self {
             data,
             keys_a: left.keys,
@@ -285,8 +413,69 @@ impl UnitDb {
             f_off: right.candidates,
             rec10_off,
             rec20_off,
+            join_offset,
+            contexts,
             nrec,
         })
+    }
+
+    pub(crate) fn join_tables(&self) -> Option<JoinTables<'_>> {
+        let offset = self.join_offset?;
+        Some(JoinTables(&self.data[offset..offset + BANDS * MATRIX_SIZE]))
+    }
+
+    pub(crate) fn context_cost(
+        &self,
+        phone: u8,
+        left: bool,
+        neighbours: [u8; 4],
+        rec: &Rec,
+    ) -> Option<u32> {
+        let base = usize::from(phone) * CONTEXT_FIELDS * 2 + usize::from(!left);
+        let f = rec.rec10;
+        let mut total = 0;
+        for (i, candidate) in [f[4], f[6], f[3], f[7]].into_iter().enumerate() {
+            let wanted = neighbours[i];
+            let table = self.contexts.get(base + 2 * i)?;
+            if candidate == wanted {
+                continue;
+            }
+            if usize::from(candidate.max(wanted)) >= PHONE_COUNT {
+                return None;
+            }
+            let class = |c: u8| usize::from(self.data[table.classes + c as usize]);
+            let a = class(candidate);
+            let b = class(wanted);
+            let row = a.min(b);
+            let index = row * (2 * table.count - row - 1) / 2 + a.max(b);
+            let pos = table.start + 2 * index;
+            total += u32::from(u16::from_le_bytes([self.data[pos], self.data[pos + 1]]));
+        }
+        Some(total)
+    }
+
+    pub(crate) fn edges(&self, id: u32) -> Option<Edges> {
+        if id as usize >= self.nrec {
+            return None;
+        }
+        let start = self.rec20_off + id as usize * RECORD_BYTES;
+        let bytes = &self.data[start..start + RECORD_BYTES];
+        let mut edges = Edges::default();
+        if bytes[6..18]
+            .iter()
+            .any(|&v| usize::from(v) >= SPECTRAL_CODES)
+        {
+            return None;
+        }
+        for (frame, codes) in edges
+            .frames
+            .iter_mut()
+            .zip(bytes[6..18].chunks_exact(BANDS))
+        {
+            frame.copy_from_slice(codes);
+        }
+        edges.pitch.copy_from_slice(&bytes[18..20]);
+        Some(edges)
     }
 
     #[inline]
@@ -471,5 +660,68 @@ impl UnitDb {
 
     pub fn info(&self) -> String {
         format!("unitdb nrec={} samples={}", self.nrec, self.data.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_join_tables_require_contiguous_lists_and_symmetric_costs() {
+        let start = HALF_LISTS * 6;
+        let mut bytes = vec![0; start + BANDS * MATRIX_SIZE];
+        bytes[HALF_LISTS * 4] = 2;
+        assert!(join_table_offset(&bytes, 2).is_none());
+        bytes[start + 1] = 9;
+        assert!(join_table_offset(&bytes, 2).is_none());
+        bytes[start + SPECTRAL_CODES] = 9;
+        assert_eq!(join_table_offset(&bytes, 2), Some(start));
+        assert!(join_table_offset(&bytes, 3).is_none());
+        assert!(join_table_offset(&bytes[1..], 2).is_none());
+        let mut right = Edges::default();
+        right.frames[1][0] = 1;
+        let tables = JoinTables(&bytes[start..]);
+        assert_eq!(tables.distance(&Edges::default(), &right), 27);
+        bytes[0] = 1;
+        assert!(join_table_offset(&bytes, 2).is_none());
+    }
+
+    #[test]
+    fn pack_context_distances_are_symmetric() {
+        let Some(dir) = std::env::var_os("ZARYA_TEST_PACK") else {
+            return;
+        };
+        let db = UnitDb::load(&std::path::PathBuf::from(dir).join("unitdb.dat")).unwrap();
+        let Some(offset) = db.join_offset else { return };
+        if offset + BANDS * MATRIX_SIZE == db.data.len() {
+            return;
+        }
+        assert_eq!(db.contexts.len(), PHONE_COUNT * CONTEXT_FIELDS * 2);
+        let mut unit = db.rec(0);
+        for t in 0..PHONE_COUNT as u8 {
+            unit.rec10[4] = 0;
+            let forward = db.context_cost(t, true, [1, 0, 0, 0], &unit).unwrap();
+            unit.rec10[4] = 1;
+            let reverse = db.context_cost(t, true, [0, 0, 0, 0], &unit).unwrap();
+            assert_eq!(forward, reverse);
+        }
+    }
+
+    #[test]
+    fn context_table_shape_and_class_bounds_are_checked() {
+        let count = PHONE_COUNT * 2 * CONTEXT_FIELDS;
+        let mut table = vec![0u8; aligned(6) + aligned(PHONE_COUNT)];
+        table[2] = 12;
+        table[8] = 1;
+        table.extend_from_slice(&[0, 0, 1, 0]);
+        let mut bytes = table.repeat(count);
+        let parsed = parse_contexts(&bytes, 0).unwrap();
+        assert_eq!(parsed.len(), count);
+        assert_eq!(parsed[1].start, table.len());
+        assert_eq!(parsed[0].count, 2);
+        assert!(parse_contexts(&bytes[..bytes.len() - 1], 0).is_none());
+        bytes[8] = 2;
+        assert!(parse_contexts(&bytes, 0).is_none());
     }
 }

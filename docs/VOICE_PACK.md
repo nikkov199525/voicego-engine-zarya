@@ -76,7 +76,9 @@ file. Older padded synthetic indexes remain supported.
 `rec10` holds 10 feature bytes per unit record. `rec20` is a 20-byte stride:
 `start`/`flag` in the first little-endian `u32` (`start = dword & 0x7fffffff`,
 `flag = dword >> 31`), `dur = (byte4 << 4) | (byte5 >> 4)` (12-bit ticks,
-0–409.5 ms); bytes 6–19 are reserved/padding. Record ids outside
+0–409.5 ms). In an extended index, bytes 6–17 contain four triples of spectral
+codes and bytes 18–19 describe the pitch at each edge. Compact packs can
+leave these bytes empty. Record ids outside
 `[0, nrec)` are rejected safely as empty records.
 
 Candidate lookup uses a context key over the raw phone bytes
@@ -94,10 +96,28 @@ wildcarded analogously. Keys are sorted ascending; offsets index candidate ids
 relative to the table start. A malformed/truncated file or out-of-range
 candidate id yields no candidates or an empty record instead of panicking.
 
-Half pairing: left half `L` and right half `R` belong to the same recorded unit
-when `rec10` is equal and `R.start == L.start + L.dur` (modulo 32-bit start);
-paired halves are concatenated sample-exactly. Unpaired halves are joined by
-period-aligned COLA crossfades.
+### Optional selection tables
+
+The extended index appends two lists per phone code, one per half. The
+directory holds 176 start indices (u32), then 176 lengths (u16). Nonempty
+lists cover the records in order. Three symmetric 128 × 128 byte matrices
+give the cost of changing spectral codes across a cut.
+
+Each phone in the raw alphabet can also have eight context tables. They
+describe the preceding, following, second preceding and second following
+phone, with left and right halves interleaved. Each table contains the
+upper triangle of a symmetric cost matrix (u16), a phone-to-class mapping
+(bytes) and row offsets (u16). Each section is aligned to four bytes.
+Invalid or missing context tables fall back to direct comparisons.
+
+For connected speech with an extended index the engine scores both halves
+of each phone in a bounded search across a phrase. It uses duration, pitch,
+stress and neighbour features from `rec10` along with the spectral costs.
+Adjacent units from one uninterrupted recording are concatenated directly.
+Other joins use phase alignment and a raised-cosine crossfade. At neutral
+pitch the original pitch movement is retained. The isolated-character
+renderer and packs without valid join tables keep local selection and
+explicit pitch contours.
 
 ## Optional personas (`presets.toml`)
 

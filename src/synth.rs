@@ -732,6 +732,10 @@ impl SynthEngine {
         let mut phrase = std::mem::take(&mut sc.group);
         phrase.clear();
         let mut spans: Vec<PhoneSpan> = Vec::with_capacity(ph.chars.len());
+        let unbroken_end = |id| {
+            let rec = u.rec(id);
+            (rec.flag == 0).then_some(rec.start + rec.dur)
+        };
         let mut previous_end = None;
         if emit_lead {
             if let Some(c) = cancel {
@@ -741,9 +745,7 @@ impl SynthEngine {
                 }
             }
             self.append_boundary(&raw, true, &mut phrase, sc)?;
-            previous_end = self
-                .boundary_cid(&raw, true)
-                .map(|id| u.rec_start(id) + u.rec_dur(id));
+            previous_end = self.boundary_cid(&raw, true).and_then(unbroken_end);
         }
         let mut trimmed_closure = 0;
         let letter = matches!(
@@ -755,6 +757,17 @@ impl SynthEngine {
             )
         );
         let n = ph.chars.len();
+        let durations: Vec<f64> = raw
+            .windows(3)
+            .enumerate()
+            .map(|(i, tri)| ph.duration(i, tri[0], tri[1], tri[2]))
+            .collect();
+        let sequence = if ph.character_contour.is_none() && n >= 3 && u.join_tables().is_some() {
+            let prosody = ph.pitch_plan(&durations);
+            crate::path_selection::select(u, &raw, &durations, &prosody, cancel)
+        } else {
+            None
+        };
         for pi in 0..n {
             if let Some(c) = cancel {
                 if c.load(Ordering::Relaxed) {
@@ -766,10 +779,12 @@ impl SynthEngine {
             let cur = raw[ri];
             let left = raw[ri - 1];
             let right = raw[ri + 1];
-            u.lookup_into(cur, left, right, true, &mut sc.left_ids);
-            u.lookup_into(cur, left, right, false, &mut sc.right_ids);
+            if sequence.is_none() {
+                u.lookup_into(cur, left, right, true, &mut sc.left_ids);
+                u.lookup_into(cur, left, right, false, &mut sc.right_ids);
+            }
             let start = phrase.len();
-            if sc.left_ids.is_empty() || sc.right_ids.is_empty() {
+            if sequence.is_none() && (sc.left_ids.is_empty() || sc.right_ids.is_empty()) {
                 let cands = if !sc.left_ids.is_empty() {
                     &sc.left_ids
                 } else {
@@ -786,7 +801,7 @@ impl SynthEngine {
                         previous_end == Some(start),
                         &mut sc.join,
                     );
-                    previous_end = Some(start + u.rec_dur(cid));
+                    previous_end = unbroken_end(cid);
                 } else if cur == b'?' {
                     // Some older voice packs omit the optional vowel-onset
                     // unit. The following vowel still has its own context.
@@ -797,112 +812,71 @@ impl SynthEngine {
                     )));
                 }
             } else {
-                let word_start = if pi == 0 {
-                    ph.starts_word
+                let tgt = durations[pi];
+                let selected = if let Some(path) = &sequence {
+                    Some(path[pi])
                 } else {
-                    ph.ends[pi - 1]
-                };
-                let word_end = ph.ends.get(pi).copied().unwrap_or(false);
-                let mut tgt = selector::target_ticks_ctx(
-                    cur as char,
-                    left as char,
-                    right as char,
-                    word_start,
-                    word_end,
-                );
-                if selector::is_vowel_raw(cur as char)
-                    && selector::is_stressed_vowel_raw(cur as char)
-                    && !ph.stress[pi]
-                {
-                    tgt *= 0.84;
-                }
-                if ph.character_contour.is_none() {
-                    tgt = selector::speech_ticks(
+                    sc.sel.preferred_start = previous_end;
+                    let held_sound = letter
+                        && (selector::is_vowel_raw(cur as char)
+                            || matches!(cur, b'm' | b'n' | b'l' | b'L' | b'j'));
+                    let alternatives = selector::half_candidates(
+                        u,
+                        &sc.left_ids,
+                        &sc.right_ids,
                         tgt,
-                        left as char,
-                        cur as char,
-                        right as char,
-                        ph.stress[pi],
+                        0.06,
+                        0.55,
+                        0.04,
+                        if held_sound { 18 } else { 6 },
+                        &mut sc.sel,
                     );
-                    // A reduced final vowel can stand for both vowels of
-                    // -ние or -ния. Leave time for the preceding nasal.
-                    if cur == b'N' && right == b'$' && ph.ends.get(pi + 1) == Some(&true) {
-                        tgt = tgt.max(950.0);
-                    }
-                    if cur == b'$' && left == b'N' && word_end {
-                        tgt = tgt.max(950.0);
-                    }
-                    if pi == 0 && ph.long_onset {
-                        tgt = tgt.max(1900.0);
-                    }
-                }
-                if !selector::is_vowel_raw(cur as char) && (cur == left || cur == right) {
-                    tgt *= 0.68;
-                }
-                if right == b'#'
-                    && !ph.stress[pi]
-                    && pi > 0
-                    && !ph.stress[pi - 1]
-                    && selector::is_vowel_raw(left as char)
-                    && selector::is_vowel_raw(cur as char)
-                {
-                    // Adjacent post-tonic vowels share the final syllable's time.
-                    tgt = tgt.min(550.0);
-                }
-                sc.sel.preferred_start = previous_end;
-                let held_sound = letter
-                    && (selector::is_vowel_raw(cur as char)
-                        || matches!(cur, b'm' | b'n' | b'l' | b'L' | b'j'));
-                let alternatives = selector::half_candidates(
-                    u,
-                    &sc.left_ids,
-                    &sc.right_ids,
-                    tgt,
-                    0.06,
-                    0.55,
-                    0.04,
-                    if held_sound { 18 } else { 6 },
-                    &mut sc.sel,
-                );
-                let mut selected = None;
-                let voiced_join =
-                    selector::is_voiced_raw(left as char) && selector::is_voiced_raw(cur as char);
-                let tail = psola::EdgeFeatures::from_pcm(&phrase, sr, false);
-                for candidate in alternatives {
-                    if let Some(c) = cancel {
-                        if c.load(Ordering::Relaxed) {
-                            sc.group = phrase;
-                            return Err(SynthError::Cancelled);
+                    let mut selected = None;
+                    let voiced_join = selector::is_voiced_raw(left as char)
+                        && selector::is_voiced_raw(cur as char);
+                    let tail = psola::EdgeFeatures::from_pcm(&phrase, sr, false);
+                    for candidate in alternatives {
+                        if let Some(c) = cancel {
+                            if c.load(Ordering::Relaxed) {
+                                sc.group = phrase;
+                                return Err(SynthError::Cancelled);
+                            }
                         }
-                    }
-                    let choice = candidate.choice;
-                    let mut cost = candidate.cost;
-                    self.pack
-                        .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
-                    if held_sound {
-                        cost += sustained_level_cost(&sc.unit_pcm);
-                    }
-                    if voiced_join && previous_end != Some(u.rec_start(choice.cid_l)) {
-                        let head = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, true);
-                        cost += 0.10 * tail.distance(head);
-                    }
-                    if !choice.paired || held_sound {
-                        let left_edge = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, false);
+                        let choice = candidate.choice;
+                        let mut cost = candidate.cost;
                         self.pack
-                            .fill_unit(choice.cid_r, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+                            .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
                         if held_sound {
                             cost += sustained_level_cost(&sc.unit_pcm);
                         }
-                        if !choice.paired {
-                            let right_edge = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, true);
-                            cost += 0.18 * left_edge.distance(right_edge);
+                        if voiced_join && previous_end != Some(u.rec_start(choice.cid_l)) {
+                            let head = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, true);
+                            cost += 0.10 * tail.distance(head);
+                        }
+                        if !choice.paired || held_sound {
+                            let left_edge = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, false);
+                            self.pack.fill_unit(
+                                choice.cid_r,
+                                &mut sc.unit_pcm,
+                                &mut sc.unit_bytes,
+                            )?;
+                            if held_sound {
+                                cost += sustained_level_cost(&sc.unit_pcm);
+                            }
+                            if !choice.paired {
+                                let right_edge =
+                                    psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, true);
+                                cost += 0.18 * left_edge.distance(right_edge);
+                            }
+                        }
+                        if selected.as_ref().map_or(true, |(best, _)| cost < *best) {
+                            selected = Some((cost, choice));
                         }
                     }
-                    if selected.as_ref().map_or(true, |(best, _)| cost < *best) {
-                        selected = Some((cost, choice));
-                    }
-                }
-                if let Some((_, choice)) = selected {
+
+                    selected.map(|(_, choice)| choice)
+                };
+                if let Some(choice) = selected {
                     self.pack
                         .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
                     let start = u.rec_start(choice.cid_l);
@@ -935,7 +909,7 @@ impl SynthEngine {
                     self.pack
                         .fill_unit(choice.cid_r, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
                     psola::join_segment(&mut phrase, &sc.unit_pcm, sr, choice.paired, &mut sc.join);
-                    previous_end = Some(u.rec_start(choice.cid_r) + choice.dur_r);
+                    previous_end = unbroken_end(choice.cid_r);
                 }
             }
             let stressed = ph.stress[pi];
@@ -990,6 +964,14 @@ impl SynthEngine {
         if std::env::var_os("ZARYA_NO_PSOLA").is_some() {
             sc.group_shape.clear();
             sc.group_shape.extend_from_slice(&sc.group);
+        } else if sequence.is_some() {
+            psola::shift_pitch_into(
+                &sc.group,
+                sr,
+                params.pitch * style.pitch_multiplier(),
+                &mut sc.psola,
+                &mut sc.group_shape,
+            );
         } else {
             let pitch_mul = params.pitch * style.pitch_multiplier();
             psola::apply_pitch_contour_abs_into(
@@ -1022,7 +1004,7 @@ impl SynthEngine {
         if extension > 0 {
             rate *= sc.group_shape.len() as f32 / (sc.group_shape.len() + extension) as f32;
         }
-        if ph.keep_padding() && (rate - params.rate).abs() > 0.001 {
+        if ph.keep_padding() && ((rate - params.rate).abs() > 0.001 || (rate - 1.0).abs() > 0.001) {
             psola::scale_character(
                 &sc.group_shape,
                 sr,
@@ -1041,15 +1023,16 @@ impl SynthEngine {
             style::mix_breath(&mut sc.group_shape, sr, style.breath_db, phrase_seed(ph));
         }
         style::apply_eq(&mut sc.group_shape, sr, style);
-        let character_gain = if let Some(kind) = ph.character_contour {
-            // Compensate for recording-level differences before user volume.
-            let rms = (sc
+        let rms = || {
+            let energy = sc
                 .group_shape
                 .iter()
-                .map(|&s| (s as f64).powi(2))
-                .sum::<f64>()
-                / sc.group_shape.len().max(1) as f64)
-                .sqrt() as f32;
+                .map(|&s| f64::from(s).powi(2))
+                .sum::<f64>();
+            (energy / sc.group_shape.len().max(1) as f64).sqrt() as f32
+        };
+        let level_adjustment = if let Some(kind) = ph.character_contour {
+            // Compensate for recording-level differences before user volume.
             let target = match kind {
                 CharacterContour::OpenLetter | CharacterContour::HighLetter => 10500.0,
                 CharacterContour::LowLetter => 7000.0,
@@ -1057,16 +1040,24 @@ impl SynthEngine {
                 CharacterContour::Other => 7000.0,
             };
             let nominal = self.pack.output_gain * self.pack.character_gain;
-            let correction = (target / (rms * nominal).max(1.0))
+            let correction = (target / (rms() * nominal).max(1.0))
                 .powf(0.90)
                 .clamp(0.65, 3.5);
             self.pack.character_gain * correction
+        } else if sequence.is_some() && self.pack.name == "sonya" {
+            if ph.short_word.is_some() {
+                // A single short word can draw all its voiced energy from
+                // one unusually quiet recording. Use one gain for the word.
+                (3100.0 / rms().max(1.0)).powf(0.7).clamp(0.88, 2.4)
+            } else {
+                1.18
+            }
         } else {
             1.0
         };
         style::apply_output_at_rate(
             &mut sc.group_shape,
-            params.volume.max(1.0) * self.pack.output_gain * character_gain,
+            params.volume.max(1.0) * self.pack.output_gain * level_adjustment,
             params.tone,
             sr,
         );
@@ -1170,7 +1161,7 @@ struct Phrase {
     articulation: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum WordContour {
     Low,
     FinalStress,
@@ -1236,6 +1227,166 @@ enum CharacterContour {
 }
 
 impl Phrase {
+    // The target drives the choice of recording. Its pitch movement within a
+    // phone is retained, including the release of a stressed vowel.
+    fn pitch_plan(&self, durations: &[f64]) -> Vec<crate::path_selection::Prosody> {
+        let n = durations.len();
+        let mut centers = Vec::with_capacity(n);
+        let mut elapsed = 0.0;
+        for &ticks in durations {
+            centers.push((elapsed + ticks * 0.5) as f32);
+            elapsed += ticks;
+        }
+        let last = self.stress.iter().rposition(|&s| s);
+        let first = self.stress.iter().position(|&s| s);
+        let accent = last.unwrap_or(n - 1);
+        let vowels_after = self.chars[accent + 1..]
+            .iter()
+            .filter(|&&c| selector::is_vowel_raw(c))
+            .count();
+        let last_vowel = self.chars.iter().rposition(|&p| selector::is_vowel_raw(p));
+        let english = self.english_count == n;
+        let short = first == last;
+        let last_word_start = self.ends[..n - 1]
+            .iter()
+            .rposition(|&end| end)
+            .map_or(0, |i| i + 1);
+        let plain_question = matches!(
+            self.chars.as_slice(),
+            ['S', 't', 'o'] | ['k', 't', 'o'] | ['k', 'a', 'k'] | ['g', 'D', 'e']
+        );
+        let mut out = Vec::with_capacity(n);
+        for (i, &time) in centers.iter().enumerate() {
+            // Distances are in milliseconds from the nuclear accent. Align
+            // it with the vowel even if the word has a long consonant coda.
+            let delta = (time - centers[accent]) * 0.1;
+            let position = time / elapsed.max(1.0) as f32;
+            let base = if english { 219.0 } else { 225.0 } - 13.0 * position;
+            let mut height = base;
+            if self.stress[i] {
+                height += if first == Some(i) { 22.0 } else { 16.0 };
+            }
+            if self.is_seg_end && last.is_some() {
+                if self.question && !plain_question {
+                    let rise = ((delta + 145.0) / 145.0).clamp(0.0, 1.0);
+                    let fall = if vowels_after == 0 {
+                        0.0
+                    } else {
+                        ((delta - 35.0) / 130.0).clamp(0.0, 1.0)
+                    };
+                    let peak = if vowels_after == 0 { 320.0 } else { 333.0 };
+                    let pre = if i < accent { height + 9.0 } else { base };
+                    height = pre + (peak - pre) * rise + (175.0 - peak) * fall;
+                } else {
+                    let final_f0 = match vowels_after {
+                        0 if self.short_word == Some(WordContour::Low) && n >= 4 => 167.0,
+                        0 if self.short_word.is_some()
+                            && self.short_word != Some(WordContour::FinalStress) =>
+                        {
+                            216.0
+                        }
+                        0 if short => 178.0,
+                        0 => 169.0,
+                        1 if self.short_word == Some(WordContour::InitialStress) => 222.0,
+                        1 => 185.0,
+                        2 => 215.0,
+                        _ => 249.0,
+                    };
+                    let fall = ((delta + 160.0) / 160.0).clamp(0.0, 1.0);
+                    let tail = (delta / (115.0 * vowels_after.max(1) as f32)).clamp(0.0, 1.0);
+                    height += fall * (final_f0 - height);
+                    height += tail * (166.0 - height);
+                }
+            }
+            let final_word = self.is_seg_end && i >= last_word_start;
+            out.push(crate::path_selection::Prosody {
+                pitch: height,
+                stressed: self.stress[i],
+                final_word,
+                final_syllable: final_word && last_vowel.is_some_and(|v| i >= v),
+                rising: final_word && self.question && !plain_question,
+                initial: if i == 0 {
+                    self.starts_word
+                } else {
+                    self.ends[i - 1]
+                },
+                last: self.ends[i],
+            });
+        }
+        out
+    }
+
+    fn duration(&self, pi: usize, left: u8, cur: u8, right: u8) -> f64 {
+        let word_start = if pi == 0 {
+            self.starts_word
+        } else {
+            self.ends[pi - 1]
+        };
+        let word_end = self.ends.get(pi).copied().unwrap_or(false);
+        let mut tgt = selector::target_ticks_ctx(
+            cur as char,
+            left as char,
+            right as char,
+            word_start,
+            word_end,
+        );
+        if selector::is_vowel_raw(cur as char)
+            && selector::is_stressed_vowel_raw(cur as char)
+            && !self.stress[pi]
+        {
+            tgt *= 0.84;
+        }
+        if self.character_contour.is_none() {
+            tgt = selector::speech_ticks(
+                tgt,
+                left as char,
+                cur as char,
+                right as char,
+                self.stress[pi],
+            );
+            // A reduced final vowel can stand for both vowels of
+            // -ние or -ния. Leave time for the preceding nasal.
+            if cur == b'N' && right == b'$' && self.ends.get(pi + 1) == Some(&true) {
+                tgt = tgt.max(950.0);
+            }
+            if cur == b'$' && left == b'N' && word_end {
+                tgt = tgt.max(950.0);
+            }
+            if cur == b'T' && right == b'#' && self.chars.len() > 4 {
+                tgt = tgt.min(1450.0);
+            }
+            if pi + 3 == self.chars.len()
+                && cur == b'n'
+                && right == b'I'
+                && self.chars[pi + 2] == '$'
+            {
+                tgt = tgt.max(1000.0);
+            }
+            if pi == 0 && self.long_onset {
+                tgt = tgt.max(1900.0);
+            }
+        }
+        if !selector::is_vowel_raw(cur as char) && (cur == left || cur == right) {
+            tgt *= 0.68;
+        }
+        if right == b'#'
+            && !self.stress[pi]
+            && pi > 0
+            && !self.stress[pi - 1]
+            && selector::is_vowel_raw(left as char)
+            && selector::is_vowel_raw(cur as char)
+        {
+            // A glide shares the final syllable. A full reduced vowel after
+            // a high vowel still carries the release of the word.
+            if matches!((left, cur), (b'I', b'$') | (b'H', b'J')) {
+                tgt = tgt.max(1300.0);
+            } else {
+                tgt = tgt.min(550.0);
+            }
+        }
+        tgt
+    }
+
     fn keep_padding(&self) -> bool {
         self.character_contour.is_some() || self.short_word.is_some()
     }
@@ -1403,6 +1554,26 @@ fn phrase_seed(ph: &Phrase) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_accent_tracks_the_vowel_before_the_coda() {
+        let dict = g2p::builtin_dictionary();
+        let plan = |text| {
+            let phrase = &parse_phrases(text, &dict)[0];
+            phrase.pitch_plan(&vec![770.0; phrase.chars.len()])
+        };
+        let question = plan("Открыть документ?");
+        let statement = plan("Открыть документ.");
+        let nucleus = question.iter().rposition(|p| p.stressed).unwrap();
+        assert!(nucleus + 1 < question.len());
+        assert!(question[nucleus].rising && question[nucleus].final_syllable);
+        assert!(!statement[nucleus].rising);
+        assert!(question[nucleus].pitch > statement[nucleus].pitch * 1.5);
+        assert!(!question[0].final_word);
+        let post = plan("Вы готовы?");
+        let nucleus = post.iter().rposition(|p| p.stressed).unwrap();
+        assert!(post[nucleus].pitch > post.last().unwrap().pitch);
+    }
 
     #[test]
     fn speech_stops_use_different_onset_and_final_times() {
