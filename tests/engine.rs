@@ -109,9 +109,29 @@ fn character_navigation_and_long_continuous_stream() {
 #[test]
 fn isolated_names_preserve_volume_and_tempo_controls() {
     let Some(eng) = engine() else { return };
-    for symbol in ["а", "ы", "A", "B", "9", "?", "£", "❤\u{fe0f}"] {
+    for symbol in [
+        "а",
+        "ы",
+        "A",
+        "B",
+        "P",
+        "T",
+        "9",
+        "?",
+        "£",
+        "❤\u{fe0f}",
+        "PDF",
+    ] {
         let mut params = SynthParams::default();
         let normal = eng.synthesize_vec(symbol, &params).unwrap();
+        assert!(normal.iter().all(|v| v.unsigned_abs() <= 24000));
+        params.volume = 0.5;
+        let half = eng.synthesize_vec(symbol, &params).unwrap();
+        assert_eq!(normal.len(), half.len());
+        assert!(normal
+            .iter()
+            .zip(half)
+            .all(|(&a, b)| (i32::from(a) - 2 * i32::from(b)).abs() <= 1));
         params.volume = 0.0;
         let muted = eng.synthesize_vec(symbol, &params).unwrap();
         assert_eq!(muted.len(), normal.len());
@@ -196,7 +216,7 @@ fn parallel_matches_sequential() {
     let Some(eng) = engine() else {
         return;
     };
-    let text = "Привет. Как дела? Ты сегодня придёшь домой? Где находится метро?";
+    let text = "Привет. Как дела? Файл PDF. Ты сегодня придёшь домой? Где находится метро?";
     let p = SynthParams {
         jobs: 1,
         ..SynthParams::default()

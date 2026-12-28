@@ -70,7 +70,7 @@ typedef struct zarya_tts_params {
     const char *persona;     /* alias for preset, used when preset NULL/"" */
     float pitch_semitones;   /* 0.0 default, clamped [-5.0, 7.0] */
     float formant_scale;     /* 1.0 default, clamped [0.90, 1.10] */
-    float eq_low_db;         /* 0.0 default, low shelf ~200 Hz, [-3.0, 3.0] */
+    float eq_low_db;         /* 0.0 default, low shelf ~250 Hz, [-3.0, 3.0] */
     float eq_presence_db;    /* 0.0 default, peak ~3 kHz, [-2.5, 2.5] */
     float eq_high_db;        /* 0.0 default, high shelf ~5 kHz, [-3.0, 3.0] */
     float breath_db;         /* 0.0 off; negative dB rel. voiced RMS, [-30,-12] */

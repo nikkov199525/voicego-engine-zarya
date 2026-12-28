@@ -3,17 +3,17 @@
 
 pub fn letter_name(c: char) -> &'static str {
     match c.to_ascii_lowercase() {
-        'a' => "ej",
+        'a' => "Ej",
         'b' => "Bi",
         'c' => "Ci",
         'd' => "Di",
         'e' => "i",
         'f' => "Ef",
-        'g' => "dZi",
-        'h' => "ejQ",
+        'g' => "dZy",
+        'h' => "EjQ",
         'i' => "aj",
-        'j' => "dZej",
-        'k' => "Kej",
+        'j' => "dZEj",
+        'k' => "kEj",
         'l' => "El",
         'm' => "Em",
         'n' => "En",

@@ -485,6 +485,29 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
 /// Pitch-preserving waveform similarity overlap-add. The target length is
 /// exact, including at rates where suitable shorter/longer units are absent.
 pub fn time_scale_into(x: &[i16], sr: u32, rate: f32, out: &mut Vec<i16>) {
+    scale_timeline(x, sr, rate, None, out);
+}
+
+/// Keep the leading and trailing silence at the requested reading rate.
+/// The extra time needed to articulate a letter belongs to the sound itself.
+pub(crate) fn scale_character(
+    x: &[i16],
+    sr: u32,
+    rate: f32,
+    user_rate: f32,
+    speech: std::ops::Range<usize>,
+    out: &mut Vec<i16>,
+) {
+    scale_timeline(x, sr, rate, Some((speech, user_rate)), out);
+}
+
+fn scale_timeline(
+    x: &[i16],
+    sr: u32,
+    rate: f32,
+    character: Option<(std::ops::Range<usize>, f32)>,
+    out: &mut Vec<i16>,
+) {
     out.clear();
     if x.is_empty() {
         return;
@@ -495,7 +518,7 @@ pub fn time_scale_into(x: &[i16], sr: u32, rate: f32, out: &mut Vec<i16>) {
         1.0
     };
     let target = ((x.len() as f64 / rate as f64).round() as usize).max(1);
-    if target == x.len() {
+    if target == x.len() && character.is_none() {
         out.extend_from_slice(x);
         return;
     }
@@ -514,14 +537,35 @@ pub fn time_scale_into(x: &[i16], sr: u32, rate: f32, out: &mut Vec<i16>) {
     let search = (sr as usize / 200).max(1);
     let last_source = x.len() - window;
     let last_target = target - window;
+    let speech_timing = character.and_then(|(speech, user_rate)| {
+        let start = speech.start as f64 / user_rate as f64;
+        let end = target as f64 - (x.len() - speech.end) as f64 / user_rate as f64;
+        (end - start > window as f64).then_some((speech, start, end, user_rate as f64))
+    });
     out.reserve(target);
     out.extend_from_slice(&x[..window]);
     let mut pos = 0;
     while pos < last_target {
         pos = (pos + hop).min(last_target);
         let overlap = out.len() - pos;
-        let expected = ((pos as f64 * last_source as f64 / last_target as f64).round() as usize)
-            .min(last_source);
+        let expected = if let Some((speech, start, end, user_rate)) = &speech_timing {
+            let center = (pos + window / 2) as f64;
+            let source = if center < *start {
+                center * user_rate
+            } else if center > *end {
+                x.len() as f64 - (target as f64 - center) * user_rate
+            } else {
+                speech.start as f64 + (center - start) * speech.len() as f64 / (end - start)
+            };
+            (source - (window / 2) as f64).round() as usize
+        } else {
+            (pos as f64 * last_source as f64 / last_target as f64).round() as usize
+        };
+        let expected = if pos == last_target {
+            last_source
+        } else {
+            expected.min(last_source)
+        };
         let mut best = expected;
         if pos != last_target {
             let mut best_score = f64::NEG_INFINITY;
@@ -1014,6 +1058,32 @@ mod tests {
                 (190.0..220.0).contains(&measured),
                 "rate {rate}: {measured} Hz"
             );
+        }
+    }
+
+    #[test]
+    fn extending_a_letter_preserves_the_padding_at_playback_rate() {
+        let pad = 2866;
+        let mut input = vec![0; pad];
+        input.extend(sine(4400, 210.0, 22050.0));
+        let end = input.len();
+        input.resize(end + pad, 0);
+        let mut out = Vec::new();
+        for rate in [1.0, 1.5] {
+            scale_character(&input, 22050, rate * 0.8, rate, pad..end, &mut out);
+            assert_eq!(
+                out.len(),
+                (input.len() as f32 / (rate * 0.8)).round() as usize
+            );
+            let expected = (pad as f32 / rate).round() as usize;
+            let first = out.iter().position(|v| v.unsigned_abs() > 200).unwrap();
+            let last = out
+                .iter()
+                .rev()
+                .position(|v| v.unsigned_abs() > 200)
+                .unwrap();
+            assert!(first.abs_diff(expected) < 330, "{first}");
+            assert!(last.abs_diff(expected) < 330, "{last}");
         }
     }
 
