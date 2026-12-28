@@ -1,14 +1,14 @@
 # English words mapped to the existing Russian phone inventory.
 # Pronunciations are approximate, with stressed and reduced vowel variants.
-a	@
+a	E j
 i	a j
-an	@ n
-the	z @
+an	E n
+the	z E
 of	@ v
 to	t u
 in	i n
 on	o n
-and	@ n d
+and	E n d
 or	o r
 is	i z
 are	a r
@@ -18,7 +18,7 @@ been	B i n
 was	v o z
 were	v E r
 you	j u
-your	j o r
+your	j o
 we	v i
 our	a u r
 they	z e j
@@ -36,8 +36,8 @@ for	f o r
 from	f r o m
 not	n o t
 no	n o u
-yes	j e s
-hello	x $ L o u
+yes	j E s
+hello	x E l o u
 hi	x a j
 good	g u d
 morning	m o r n $ n g
@@ -45,97 +45,97 @@ afternoon	a f t @ r n u n
 evening	i v n $ n g
 night	n a j t
 how	x a u
-today	t @ d e j
+today	t u d E j
 tomorrow	t @ m o r o u
-yesterday	j e s t @ r d e j
-please	P L i z
+yesterday	j e s t E r d E j
+please	p L i s
 thank	s E n k
 thanks	s E n k s
 sorry	s o r i
 excuse	$ k s K j u z
 welcome	v E l k @ m
-name	n e j m
-open	o u p @ n
+name	n E j m
+open	o u p E n
 close	k l o u z
 file	f a j l
-folder	f o u l d @ r
+folder	f o u l d E r
 press	p r E s
-enter	E n t @ r
+enter	E n t E r
 return	R $ t E r n
 escape	$ s k e j p
 delete	D $ L i t
 insert	i n s E r t
 backspace	b E k s p e j s
-space	s p e j s
-shift	S i f t
+space	s p E j s
+shift	S y f t
 tab	t E b
-control	k @ n t r o u l
+control	k E n t r o u l
 alt	o l t
-windows	v i n d @ u z
+windows	V i n d o u z
 android	E n d r o j d
-settings	s E t $ n g z
+settings	s E T i n s
 sound	s a u n d
-screen	s k r i n
-reader	R i d @ r
+screen	s k R i n
+reader	R i d E r
 read	R i d
 write	r a j t
 book	b u k
 every	E v R i
-day	d e j
-again	@ g E n
-quick	k v i k
+day	d E j
+again	E g E n
+quick	k V i k
 brown	b r a u n
 fox	f o k s
 jumps	d Z a m p s
-over	o u v @ r
-lazy	L e j z i
+over	o u v E r
+lazy	l E w i
 dog	d o g
 cat	k E t
-readme	R i d M i
+readme	R i E d m
 github	g i t x a b
 pro	p r o u
-build	b i l d
+build	B i l d
 version	v E r Z @ n
 download	d a u n l o u d
 upload	a p l o u d
 keyboard	K i b o r d
-button	b a t @ n
+button	b a t E n
 menu	m E n j u
 list	L i s t
-select	s $ L E k t
-selected	s $ L E k t $ d
-search	s E r Q
-save	s e j v
+select	s E l E k t
+selected	s E l E k T i d
+search	C o r Q
+save	s E j v
 cancel	k E n s @ l
 exit	E g z i t
 start	s t a r t
 stop	s t o p
 pause	p o z
-play	p L e j
+play	p l E j
 next	n E k s t
-previous	p r i v i @ s
-volume	v o l j u m
+previous	p R i V i E s
+volume	v o L j u m
 speech	s P i Q
 voice	v o j s
 rate	r e j t
 pitch	P i Q
-language	L E n g v $ d Z
-english	i n g l $ S
+language	l E n g V i Q
+english	i n g L i S
 russian	r a S @ n
 text	t E k s t
-message	m E s $ d Z
+message	m E C i d Z
 error	E r @ r
 warning	v o r n $ n g
 information	i n f @ r m e j S @ n
 computer	k @ m P j u t @ r
-internet	i n t @ r n E t
+internet	i n t E r n E t
 website	v E b s a j t
-browser	b r a u z @ r
+browser	b r a u z E r
 update	a p d e j t
 install	i n s t o l
 application	E p L $ k e j S @ n
 app	E p
-notification	n o u t $ f $ k e j S @ n
+notification	n o u T i F i k E j S E n
 success	s @ k s E s
 failed	f e j l d
 true	t r u
@@ -222,7 +222,7 @@ which	v i Q
 who	x u
 there	z E r
 here	x i r
-new	n j u
+new	N j u
 old	o u l d
 first	f E r s t
 last	l a s t
@@ -240,7 +240,7 @@ keys	K i z
 key	K i
 put	p u t
 my	m a j
-window	v i n d @ u
+window	V i n d o u
 ready	r E D i
 report	R $ p o r t
 support	s @ p o r t
@@ -258,18 +258,18 @@ pound	p a u n d
 pounds	p a u n d z
 pay	p e j
 today's	t @ d e j z
-saved	s e j v d
-successfully	s @ k s E s f @ L i
-check	Q E k
-connection	k @ n E k S @ n
-current	k E r @ n t
+saved	s E j v d
+successfully	s a k s E s f u L i
+check	Q e k
+connection	k E n E k S E n
+current	k o r E n t
 waiting	v e j t $ n g
 train	t r e j n
 bar	b a r
-latest	L e j T $ s t
+latest	l E j t E s t
 news	n j u z
 microsoft	m a j k r o u s o f t
-word	v E r d
+word	v o r d
 as	E z
 bluetooth	b l u T u s
 change	Q e j n d Z
@@ -287,3 +287,218 @@ connected	k @ n E k T $ d
 zoom	z u m
 join	d Z o j n
 meeting	M i T $ n g
+changed	Q e j n d Z d
+changes	Q e j n d Z $ z
+checked	Q e k t
+checking	Q E K $ n g
+connect	k E n E k t
+disconnected	D $ s k @ n E k T $ d
+headphones	x E t f o u n s
+headphone	x E t f o u n
+password	p E s v o r d
+passwords	p E s v o r d z
+try	t r a j
+tried	t r a j d
+trying	t r a j $ n g
+document	d o K j u M @ n t
+notifications	n o u T i F i k E j S E n s
+languages	L E n g v $ d Z $ z
+access	E k s E s
+denied	D $ n a j d
+disabled	D $ s e j b @ l d
+enabled	$ n e j b @ l d
+disable	D i s E j b E l
+enable	i n E j b E l
+correct	k @ r E k t
+incorrect	$ n k @ r E k t
+through	s r u
+edit	E D $ t
+reading	R i D $ n g
+screenreader	s k r i n R i d @ r
+output	a u t p u t
+input	i n p u t
+low	l o u
+high	x a j
+faster	f a s t @ r
+slow	s l o u
+slower	s l o u @ r
+speed	s P i d
+audio	o D i o u
+resume	R $ z J m
+end	E n d
+back	b E k
+field	F i l d
+messages	m E C i d Z E z
+deleted	D $ L i T $ d
+copy	k o P i
+paste	p e j s t
+closed	k l o u z d
+updated	@ p d e j T $ d
+click	k L i k
+loading	l o u D $ n g
+loaded	l o u D $ d
+continue	k @ n T i N j u
+network	N E t v @ r k
+options	o p S @ n z
+desktop	d E s k t o p
+files	f a j l z
+folders	f o u l d @ r z
+type	t a j p
+shortcut	S o r t k a t
+available	@ v e j l @ b @ l
+automatic	o t @ M E T $ k
+automatically	o t @ M E T $ k L i
+characters	K E r @ k t @ r z
+character	K E r @ k t @ r
+pronunciation	p r @ n a n C i e j S @ n
+letter	L E t @ r
+letters	L E t @ r z
+user	j u z @ r
+applications	E p L $ K e j S @ n z
+program	p r o u g r E m
+device	D $ v a j s
+devices	D $ v a j s $ z
+record	R $ k o r d
+recording	R $ k o r D $ n g
+opened	o u p @ n d
+headset	x E d s E t
+switch	s v i Q
+mode	m o u d
+focus	f o u k @ s
+dialog	d a j @ l o g
+dialogue	d a j @ l o g
+checkbox	Q E k b o k s
+items	a j t @ m z
+confirm	k @ n f @ r m
+confirmation	k o n f @ r M e j S @ n
+pressing	p r E C $ n g
+downloaded	d a u n l o u D $ d
+downloading	d a u n l o u D $ n g
+speaking	s P i K $ n g
+speaker	s P i k @ r
+speakers	s P i k @ r z
+microphone	m a j k r @ f o u n
+default	D $ f o l t
+send	s E n d
+sent	s E n t
+receive	R $ C i v
+received	R $ C i v d
+email	i m e j l
+address	@ d r E s
+phone	f o u n
+number	n a m b @ r
+numbers	n a m b @ r z
+code	k o u d
+forward	f o r v @ r d
+accessibility	E k s E s $ B i L $ T i
+mouse	m a u s
+command	k @ m a n d
+commands	k @ m a n d z
+date	d e j t
+drag	d r E g
+drop	d r o p
+maximize	M E k s $ m a j z
+minimize	M i N $ m a j z
+selecting	s $ L E k T $ n g
+filter	F i l t @ r
+status	s t e j t @ s
+progress	p r o u g r E s
+complete	k @ m P L i t
+completed	k @ m P L i T $ d
+special	s P E S @ l
+correctly	k @ r E k t L i
+music	M j u z $ k
+video	V i D i o u
+voices	v o j s $ z
+listen	L i s @ n
+playing	p L e j $ n g
+playback	p l E j b E k
+synthesis	C i n T $ s $ s
+synthesizer	C i n T $ s a j z @ r
+engine	E n d Z E n
+quality	k v o L $ T i
+test	t E s t
+testing	t E s T $ n g
+full	f u l
+sentence	s E n t @ n s
+sentences	s E n t @ n s $ z
+words	v o r d z
+unavailable	@ n @ v e j l @ b @ l
+different	D i f @ r @ n t
+hotkey	x o t K i
+setting	s E T i n
+double	d a b @ l
+single	C i n g @ l
+symbol	C i m b @ l
+symbols	C i m b @ l z
+repeat	R $ P i t
+repeated	R $ P i T $ d
+long	l o n g
+short	S o r t
+restart	R i s t a r t
+installed	i n s t o l d
+installation	$ n s t @ L e j S @ n
+service	s @ r V $ s
+services	s @ r V $ s $ z
+server	s @ r v @ r
+remote	R $ m o u t
+local	l o u k @ l
+login	l o g i n
+logout	l o g a u t
+online	o n l a j n
+offline	o f l a j n
+retry	R i t r a j
+following	f o l o u $ n g
+cancelled	k E n s @ l d
+link	L i n k
+links	L i n k s
+visited	V i z $ T $ d
+clickable	k L i k @ b @ l
+heading	x E D $ n g
+level	L E v @ l
+page	p e j d Z
+pages	p e j d Z $ z
+slide	s l a j d
+table	t e j b @ l
+column	k o l @ m
+row	r o u
+line	l a j n
+typing	t a j P $ n g
+position	p @ z i S @ n
+cursor	k @ r s @ r
+location	l o u K e j S @ n
+selection	C i l E k S E n
+accessible	E k s E s $ b @ l
+unselected	@ n s $ L E k T $ d
+unchecked	@ n Q E k t
+notified	N o u T $ f a j d
+toolbar	t u l b a r
+navigation	N E V $ g e j S @ n
+panel	p E n @ l
+unread	@ n R E d
+private	p r a j v $ t
+option	o p S @ n
+configuration	k @ n F i g j u R e j S @ n
+preferences	p R E f @ r @ n s $ z
+copying	k o P i $ n g
+move	m u v
+moving	m u V $ n g
+editable	E D $ t @ b @ l
+action	E k S @ n
+actions	E k S @ n z
+echo	E k o u
+spacebar	s p e j s b a r
+caps	k E p s
+lock	l o k
+locked	l o k t
+unlocked	@ n l o k t
+french	f r E n Q
+german	d Z @ r m @ n
+spanish	s p E N $ S
+italian	$ t E L j @ n
+use	j u z
+using	j u z $ n g
+readers	R i d @ r z
+pressed	p r E s t
+running	r a N i n k
+starting	s t o r T i n k

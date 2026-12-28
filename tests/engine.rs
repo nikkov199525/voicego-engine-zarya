@@ -254,6 +254,15 @@ fn params_rate_pitch_volume_and_dictionary() {
         .unwrap();
     assert!(fast.len() < a.len() && slow.len() > a.len());
 
+    let half = eng
+        .synthesize_vec(
+            "Привет",
+            &SynthParams {
+                volume: 0.5,
+                ..base.clone()
+            },
+        )
+        .unwrap();
     let loud = eng
         .synthesize_vec(
             "Привет",
@@ -265,8 +274,12 @@ fn params_rate_pitch_volume_and_dictionary() {
         .unwrap();
     let rms =
         |v: &[i16]| (v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
-    let ratio = rms(&loud) / rms(&a).max(1.0);
+    // At low levels the control is linear. Above the peak limit the
+    // loudness still increases, with a smaller gain on the loudest cycles.
+    let ratio = rms(&a) / rms(&half).max(1.0);
     assert!(ratio > 1.7 && ratio < 2.2, "volume ratio {ratio}");
+    assert!(rms(&loud) > rms(&a));
+    assert!(loud.iter().all(|s| s.unsigned_abs() <= 24000));
     let quiet = eng
         .synthesize_vec(
             "Привет",

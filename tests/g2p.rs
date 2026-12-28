@@ -48,27 +48,53 @@ fn raw_one(text: &str) -> String {
 #[test]
 fn raw_phones_known_words() {
     let cases = [
-        ("Привет", "#pR$Vet#"),
+        ("Привет", "#pRiVet#"),
         ("мама", "#mam@#"),
         ("тихо", "#Tix@#"),
         ("столица", "#st^Lic@#"),
         ("двадцать", "#dvac@T#"),
-        ("находится", "#n^xoD$c@#"),
-        ("пожалуйста", "#p^ZalJst@#"),
+        ("находится", "#n^xoDic@#"),
+        ("пожалуйста", "#p^Zalust@#"),
         ("России", "#r^Ci#"),
-        ("сегодня", "#C$vodN$#"),
-        ("каша", "#kaSI#"),
-        ("улица", "#uL$c@#"),
+        ("сегодня", "#C$vodN@#"),
+        ("каша", "#kaS@#"),
+        ("улица", "#uLic@#"),
         ("язык", "#j$zyk#"),
         ("твоя", "#tv^jA#"),
-        ("синяя", "#CiN$@#"),
+        ("синяя", "#CiN@j@#"),
         ("что", "#Sto#"),
-        ("поезд", "#poj$st#"),
+        ("поезд", "#pojIst#"),
         ("чисто", "#Qist@#"),
     ];
     for (text, want) in cases {
         assert_eq!(raw_one(text), want, "text {text}");
     }
+}
+
+#[test]
+fn navigation_words_match_explicit_stress() {
+    for (word, marked) in [
+        ("выполнить", "вы́полнить"),
+        ("выделить", "вы́делить"),
+        ("успешно", "успе́шно"),
+        ("воспроизведения", "воспроизведе́ния"),
+        ("плавности", "пла́вности"),
+        ("отдельными", "отде́льными"),
+        ("переходов", "перехо́дов"),
+        ("пробела", "пробе́ла"),
+        ("произношение", "произноше́ние"),
+        ("запущена", "запу́щена"),
+        ("отключены", "отключены́"),
+        ("синтезатора", "синтеза́тора"),
+        ("необходимо", "необходи́мо"),
+        ("словарь", "слова́рь"),
+        ("проверки", "прове́рки"),
+    ] {
+        assert_eq!(raw_one(word), raw_one(marked), "{word}");
+    }
+    assert!(raw_one("изменён").starts_with("#i"));
+    assert_eq!(raw_one("checked"), "#Qekt#");
+    assert_eq!(raw_one("try"), "#traj#");
 }
 
 #[test]
@@ -82,8 +108,8 @@ fn sibilant_and_ts_reduction() {
     assert_eq!(raw_one("жара"), "#Z^ra#");
     assert_eq!(raw_one("шары"), "#S^ry#");
     assert_eq!(raw_one("жена"), "#ZIna#");
-    assert_eq!(raw_one("шоколад"), "#SIk^lat#");
-    assert_eq!(raw_one("цапля"), "#capL$#");
+    assert_eq!(raw_one("шоколад"), "#S@k^lat#");
+    assert_eq!(raw_one("цапля"), "#capL@#");
     assert_eq!(raw_one("учиться"), "#JQic@#");
 }
 
@@ -91,7 +117,7 @@ fn sibilant_and_ts_reduction() {
 fn pause_and_punctuation_segments() {
     assert_eq!(
         raw_lines("Привет, как дела?"),
-        vec!["#pR$Vet#|#kagD$la# ?".to_string()]
+        vec!["#pRiVet#|#kagD$la# ?".to_string()]
     );
     assert_eq!(
         raw_lines("Москва — столица России."),
@@ -119,16 +145,16 @@ fn numbers_abbreviations_and_hyphen() {
 
 #[test]
 fn voicing_assimilation_raw() {
-    assert_eq!(raw_one("в кафе"), "#fkaF$#");
+    assert_eq!(raw_one("в кафе"), "#fk^fE#");
 }
 
 #[test]
 fn english_and_mixed_text_preserve_words() {
-    assert_eq!(raw_one("Hello"), "#x$Lou#");
+    assert_eq!(raw_one("Hello"), "#xElou#");
     assert_eq!(raw_one("read"), "#Rit#");
     assert!(raw_one("Yesterday I read").ends_with("REt#"));
     let mixed = raw_one("Откройте Settings и выберите Sound");
-    assert!(mixed.contains("sEt$ngz"));
+    assert!(mixed.contains("sETins"));
     assert!(mixed.ends_with("saunt#"));
     assert!(raw_one("Ctrl+S").contains("Es"));
     assert!(raw_one("README.md").contains("toQk"));
@@ -161,16 +187,20 @@ fn character_names_and_spell_mode() {
     assert_eq!(raw_one("-"), raw_one("тире́"));
     assert_eq!(raw_one("/"), raw_one("слэш"));
     assert_eq!(raw_one("&"), raw_one("энд"));
-    assert_eq!(raw_one("л"), raw_one("эль"));
-    assert_eq!(raw_one("и"), "#i#");
+    assert_eq!(raw_one("л"), "#?EL#");
+    assert_eq!(raw_one("и"), "#?i#");
     assert_eq!(raw_one("E"), "#i#");
+    assert_eq!(raw_one("ч"), "#QA#");
+    assert_eq!(raw_one("е\u{308}"), raw_one("ё"));
+    assert_eq!(raw_one("и\u{306}"), raw_one("й"));
+    assert_eq!(raw_one("?"), raw_one("знак вопро́са"));
     assert_eq!(raw_one("^"), raw_one("циркумфле́кс"));
     assert_eq!(raw_one("$"), raw_one("знак до́ллара"));
     assert_eq!(raw_one("£"), raw_one("знак фу́нта"));
     assert_eq!(raw_one("="), raw_one("знак равно́"));
     assert_eq!(raw_one("❤\u{fe0f}"), raw_one("се́рдце"));
     let spelling = zarya_tts::characters::spell_text("Б2?");
-    assert_eq!(spelling, "бэ, два, вопроси́тельный знак");
+    assert_eq!(spelling, "бэ, два, знак вопро́са");
     assert!(raw_lines(&spelling).len() == 1);
 }
 

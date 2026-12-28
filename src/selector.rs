@@ -32,6 +32,32 @@ pub fn is_stressed_vowel_raw(c: char) -> bool {
     matches!(c, 'a' | 'A' | 'e' | 'E' | 'i' | 'o' | 'O' | 'u' | 'U' | 'y')
 }
 
+pub(crate) fn is_voiced_raw(c: char) -> bool {
+    is_vowel_raw(c)
+        || matches!(
+            c,
+            'b' | 'B'
+                | 'd'
+                | 'D'
+                | 'g'
+                | 'G'
+                | 'v'
+                | 'V'
+                | 'z'
+                | 'w'
+                | 'Z'
+                | 'q'
+                | 'm'
+                | 'M'
+                | 'n'
+                | 'N'
+                | 'l'
+                | 'L'
+                | 'r'
+                | 'R'
+                | 'j'
+        )
+}
 /// Base phone duration in 0.1 ms ticks for voice sonya, calibrated from
 /// reference utterance measurements with per-symbol ridge regression plus context terms.
 fn dur_base(ch: char) -> f64 {
@@ -88,7 +114,7 @@ fn dur_base(ch: char) -> f64 {
         'X' => 1147.0,
         'w' => 798.0,
         'B' => 650.0,
-        '?' => 600.0,
+        '?' => 180.0,
         'h' => 800.0,
         _ => 700.0,
     }
@@ -142,6 +168,12 @@ pub struct HalfChoice {
     pub dur_r: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ScoredChoice {
+    pub choice: HalfChoice,
+    pub cost: f64,
+}
+
 #[derive(Default)]
 pub struct SelectScratch {
     rec_l: Vec<Rec>,
@@ -163,8 +195,36 @@ pub fn select_half_pair(
     splice_pen: f64,
     sc: &mut SelectScratch,
 ) -> Option<HalfChoice> {
+    half_candidates(
+        u,
+        l_ids,
+        r_ids,
+        target,
+        rank_w,
+        paired_bonus,
+        splice_pen,
+        1,
+        sc,
+    )
+    .first()
+    .map(|c| c.choice)
+}
+
+/// Keep several competitive alternatives so adjacent phones can be selected
+/// together. The original duration/rank score supplies the acoustic prior.
+pub(crate) fn half_candidates(
+    u: &UnitDb,
+    l_ids: &[u32],
+    r_ids: &[u32],
+    target: f64,
+    rank_w: f64,
+    paired_bonus: f64,
+    splice_pen: f64,
+    count: usize,
+    sc: &mut SelectScratch,
+) -> Vec<ScoredChoice> {
     if l_ids.is_empty() || r_ids.is_empty() {
-        return None;
+        return Vec::new();
     }
     sc.rec_l.clear();
     sc.rec_l.reserve(l_ids.len());
@@ -189,7 +249,23 @@ pub fn select_half_pair(
     let nl = l_ids.len() as f64;
     let nr = r_ids.len() as f64;
     let denom = |n: f64| if n > 1.0 { n - 1.0 } else { 1.0 };
-    let mut best: Option<(f64, usize, usize, bool)> = None;
+    let mut best: Vec<(f64, usize, usize, bool)> = Vec::with_capacity(count);
+    let mut consider = |cost: f64, i: usize, j: usize, paired: bool| {
+        if best.len() == count && best.last().is_some_and(|b| cost >= b.0) {
+            return;
+        }
+        if let Some(position) = best.iter().position(|b| b.1 == i && b.2 == j) {
+            if best[position].0 <= cost {
+                return;
+            }
+            best.remove(position);
+        }
+        let position = best.partition_point(|b| b.0 <= cost);
+        best.insert(position, (cost, i, j, paired));
+        if best.len() > count {
+            best.pop();
+        }
+    };
     let max_target = target.max(150.0);
     for (i, r_l) in sc.rec_l.iter().enumerate() {
         let dl = r_l.dur as f64;
@@ -209,9 +285,7 @@ pub fn select_half_pair(
                 let dur_cost = (sum - target).abs() / max_target;
                 let rk = rank_w * (i as f64 / denom(nl) + j as f64 / denom(nr));
                 let cost = dur_cost + rk - paired_bonus + continuity;
-                if best.map_or(true, |b| cost < b.0) {
-                    best = Some((cost, i, j, true));
-                }
+                consider(cost, i, j, true);
             }
         }
         let want = target - dl;
@@ -228,26 +302,26 @@ pub fn select_half_pair(
             let dur_cost = (sum - target).abs() / max_target;
             let rk = rank_w * (i as f64 / denom(nl) + j as f64 / denom(nr));
             let cost = dur_cost + rk + splice_pen + continuity;
-            if best.map_or(true, |b| cost < b.0) {
-                best = Some((cost, i, j, false));
-            }
+            consider(cost, i, j, false);
         }
         for j in 0..r_ids.len().min(4) {
             let sum = dl + sc.rec_r[j].dur as f64;
             let dur_cost = (sum - target).abs() / max_target;
             let rk = rank_w * (i as f64 / denom(nl) + j as f64 / denom(nr));
             let cost = dur_cost + rk + splice_pen + continuity;
-            if best.map_or(true, |b| cost < b.0) {
-                best = Some((cost, i, j, false));
-            }
+            consider(cost, i, j, false);
         }
     }
-    let (_, i, j, paired) = best?;
-    Some(HalfChoice {
-        cid_l: l_ids[i],
-        cid_r: r_ids[j],
-        paired,
-        dur_l: sc.rec_l[i].dur,
-        dur_r: sc.rec_r[j].dur,
-    })
+    best.into_iter()
+        .map(|(cost, i, j, paired)| ScoredChoice {
+            choice: HalfChoice {
+                cid_l: l_ids[i],
+                cid_r: r_ids[j],
+                paired,
+                dur_l: sc.rec_l[i].dur,
+                dur_r: sc.rec_r[j].dur,
+            },
+            cost,
+        })
+        .collect()
 }
