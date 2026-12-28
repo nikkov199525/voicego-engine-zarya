@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORM = ROOT / "platform"
 APP = PLATFORM / "app"
 PACK_FILES = ("meta.tsv", "unitdb.dat", "samples.pcm")
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 ABIS = {
     "arm64-v8a": "aarch64-linux-android",
     "armeabi-v7a": "armv7-linux-androideabi",
@@ -54,7 +54,7 @@ def main():
 
     run(tools / "aapt2.exe", "compile", "--dir", APP / "res", "-o", resources)
     run(tools / "aapt2.exe", "link", "-I", api, "--manifest", APP / "AndroidManifest.xml",
-        "--min-sdk-version", 23, "--target-sdk-version", 35, "--version-code", 7,
+        "--min-sdk-version", 23, "--target-sdk-version", 35, "--version-code", 8,
         "--version-name", VERSION, "-o", unsigned, resources)
     run(java / "bin/javac.exe", "-encoding", "UTF-8", "--release", 11, "-classpath", api,
         "-d", classes, *APP.rglob("*.java"))
