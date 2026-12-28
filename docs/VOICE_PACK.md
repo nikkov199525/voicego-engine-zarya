@@ -27,7 +27,7 @@ Comments start with `#`; lines are `key<TAB>value`:
 | `sample_rate` | PCM sample rate in Hz, 8,000–96,000 | `22050` |
 | `channels` | PCM channel count (must be `1`) | `1` |
 | `sample_format` | PCM encoding (must be `s16le`) | `s16le` |
-| `output_gain` | calibrated linear output gain, 0.25–4.0 | `1.904` for Sonya, `1.0` otherwise |
+| `output_gain` | calibrated linear output gain, 0.25–4.0 | `1.65` for Sonya, `1.0` otherwise |
 | `character_gain` | additional gain for isolated character names, 0.5–2.0 | `1.16` for Sonya, `1.0` otherwise |
 | `version` | pack version string | `0.1.0` |
 
@@ -59,20 +59,19 @@ Reads are bounded by that range, enabling stored ZIP/APK PCM without extraction.
 
 ### `unitdb.dat`
 
-All integers are little-endian. A 0x90-byte header is followed by a payload at
-offset `0x90`. Fixed tables (left-half context index):
+All integers are little-endian. Zarya's compact index begins with the magic
+`ZARYAUB1` and five unsigned 32-bit counts (left keys, left candidate ids,
+right keys, right candidate ids, records). The payload follows in order:
 
-| Field | Offset (from payload) | Entries |
-|---|---|---|
-| left keys A (`u32`) | `0` | `0x9a7b` |
-| left offsets B (`u32`) | `0x269ec` | `0x9a7b` |
-| left candidate ids C (`u32`) | `0x4d3d8` | `0xa7d89` |
-| right keys D (`u32`) | `0x2ec9fc` | `0x9a85` |
-| right offsets E (`u32`) | `0x313410` | `0x9a85` |
-| right candidate ids F (`u32`) | `0x339e24` | `0xae8ce` |
-| record count `nrec` (`u32`) | `0x5f415c` | 1 |
-| `rec10` array | `0x5f4160` | `nrec * 10` bytes |
-| `rec20` array | 4-byte aligned after `rec10` | `nrec * 20` bytes |
+1. Left keys, one candidate offset for each left key, and left candidate ids.
+2. Right keys, one candidate offset for each right key, and right candidate ids.
+3. Ten feature bytes per record, padded to a multiple of four bytes.
+4. Twenty bytes per record containing the sample start, duration and features.
+
+The loader also accepts existing indexes with the legacy header length,
+ordered context keys, offsets, terminal wildcard lists and record count.
+The positions and sizes of the individual arrays are determined from the
+file. Older padded synthetic indexes remain supported.
 
 `rec10` holds 10 feature bytes per unit record. `rec20` is a 20-byte stride:
 `start`/`flag` in the first little-endian `u32` (`start = dword & 0x7fffffff`,
@@ -88,7 +87,7 @@ code(b) = b - 0x23  if b >= 0x23 and b <= 0x7b, else 88 (wildcard)
 key     = 89 * (89 * code(left) + code(current)) + code(right)
 ```
 
-`code(0)` and `code('#') = 0x23` select the boundary/wildcard conventions used
+`code(0) = 88` and `code('#') = 0` select the wildcard/boundary conventions used
 by the pack. For a left half, a miss falls back to the right-wildcard key
 (`right=88`) and then to the both-wildcard key; for a right half the left is
 wildcarded analogously. Keys are sorted ascending; offsets index candidate ids
@@ -164,7 +163,7 @@ JYIHaAyiuU^$@oOeEPpBbTtDdKkGgFfVvXxCcswzWSqQZhNnRrMmLlj?#
 - Hard/soft consonant pairs: `p/P`, `b/B`, `t/T`, `d/D`, `k/K`, `g/G`,
   `f/F`, `v/V`, `s/C`, `z/w`, `x/X`, `m/M`, `n/N`, `l/L`, `r/R`.
 - Always hard/soft: `Z` (ж), `S` (ш), `Q` (ч), `W` (щ), `c` (ц), `j` (й).
-- `#` marks phrase boundaries; `?` is reserved.
+- `#` marks phrase boundaries; the optional `?` represents a separate vowel onset.
 
 Voice packs are data files supplied by the user; ensure you have the right to
 use them. Refer to `docs/PROVENANCE.md`.
