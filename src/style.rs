@@ -910,7 +910,7 @@ pub(crate) fn write_pcm(samples: &mut [f32], dst: &mut [i16], sr: u32, ceiling: 
     if samples.iter().any(|v| v.abs() > ceiling) {
         let sr = sr.max(1) as f32;
         let attack = (-1.0 / (0.004 * sr)).exp();
-        let release = (-1.0 / (0.045 * sr)).exp();
+        let release = (-1.0 / (0.018 * sr)).exp();
         // Hold the gain through the crest of a waveform. Otherwise every
         // increasing sample on the way to a peak would hit the ceiling.
         let hold = (sr * 0.0015).round() as usize;

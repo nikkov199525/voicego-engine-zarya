@@ -1077,7 +1077,7 @@ impl Phrase {
         let english_fraction = self.english_count as f32 / self.chars.len().max(1) as f32;
         // The accented English inventory uses shorter approximated phone
         // sequences. Give them a modest additional articulation time.
-        (user_rate * self.articulation / (1.0 + 0.12 * english_fraction)).clamp(0.4, 4.0)
+        (user_rate * self.articulation / (1.0 + 0.055 * english_fraction)).clamp(0.4, 4.0)
     }
 }
 
@@ -1317,12 +1317,17 @@ fn pitch_target(
         contour([1.04, 1.07, 1.02, 1.03, 1.05, 0.98, 0.84, 0.76], pos)
     };
     let mut bump = 0.0f32;
-    let s = sample as usize;
-    for sp in spans {
-        if sp.stressed && s >= sp.start && s < sp.end && sp.end > sp.start {
-            let frac = (s - sp.start) as f32 / (sp.end - sp.start).max(1) as f32;
-            bump += 0.04 * (std::f32::consts::PI * frac).sin();
-            break;
+    if ph.character_contour.is_none() {
+        let weight = if ph.question { 0.045 } else { 0.085 };
+        for sp in spans {
+            if sp.stressed && sp.end > sp.start {
+                let center = 0.5 * (sp.start + sp.end) as f64;
+                let width = 0.65 * (sp.end - sp.start) as f64;
+                let distance = ((sample - center) / width.max(1.0)) as f32;
+                if distance.abs() < 3.0 {
+                    bump = bump.max(weight * (-0.5 * distance * distance).exp());
+                }
+            }
         }
     }
     (base_f0 * (shape + bump) * pitch_mul).clamp(60.0, 500.0)

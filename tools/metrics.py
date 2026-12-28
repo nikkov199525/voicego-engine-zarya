@@ -249,6 +249,17 @@ def evaluate(xa, xb, sr=22050):
     flata = [v for fr in ra for v in fr]; flatb = [v for fr in rb for v in fr]
     timeline_corr = corr(flata, flatb)
     dtw, path = dtw_alignment(fa, fb)
+    rms_a, rms_b = rms(xa), rms(xb)
+    level_delta_db = None
+    level_matched_dtw = None
+    if rms_a > 0 and rms_b > 0:
+        level_delta_db = 20.0 * math.log10(rms_a / rms_b)
+        # Match overall energy without modifying either waveform or
+        # clipping the louder one. The original DTW still measures level.
+        scale = (rms_b / rms_a) ** 2
+        matched_features = [[math.log(max(0.0, math.exp(v) - 1e-3) * scale + 1e-3)
+                             for v in frame] for frame in fa]
+        level_matched_dtw, _ = dtw_alignment(matched_features, fb)
     aligned_a = [v for i, _ in path for v in fa[i]]
     aligned_b = [v for _, j in path for v in fb[j]]
     lc = corr(aligned_a, aligned_b)
@@ -283,7 +294,12 @@ def evaluate(xa, xb, sr=22050):
     dr = len(xa) / len(xb) if xb else None
     return dict(duration_ratio=dr, logband_corr=lc, timeline_logband_corr=timeline_corr,
                 lsd=lsd, dtw=dtw, env_corr=ec, f0=fm, timeline_f0=timeline_f0,
-                clicks_a=ca, clicks_b=cb, rms_a=rms(xa), rms_b=rms(xb),
+                clicks_a=ca, clicks_b=cb, rms_a=rms_a, rms_b=rms_b,
+                level_matched_dtw=level_matched_dtw, level_delta_db=level_delta_db,
+                peak_a=max((abs(x) for x in xa), default=0),
+                peak_b=max((abs(x) for x in xb), default=0),
+                full_scale_a=sum(abs(x) >= 32767 for x in xa),
+                full_scale_b=sum(abs(x) >= 32767 for x in xb),
                 samples_a=len(xa), samples_b=len(xb))
 
 def compare(pa, pb, label=''):
