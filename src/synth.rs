@@ -605,8 +605,10 @@ impl SynthEngine {
                     let sub: Vec<Phrase> = groups[si].iter().map(|&i| phrases[i].clone()).collect();
                     let mut sc = Scratch::default();
                     let mut seg_out: Vec<i16> = Vec::new();
-                    let lead_len =
-                        scale_samples(self.boundary_len(&sub[0], true), sub[0].rate(params.rate));
+                    let lead_len = scale_samples(
+                        self.boundary_len(&sub[0], true),
+                        sub[0].boundary_rate(params.rate),
+                    );
                     let seg_res = {
                         let mut collect = |c: &[i16]| {
                             seg_out.extend_from_slice(c);
@@ -664,10 +666,9 @@ impl SynthEngine {
         F: FnMut(&[i16]) -> bool,
     {
         let mut last_trail = 0usize;
+        let mut emit_lead = true;
         for (pi, ph) in phrases.iter().enumerate() {
             sink.check_cancel()?;
-            let seg_start = pi == 0 || phrases[pi - 1].is_seg_end || phrases[pi - 1].seg != ph.seg;
-            let emit_lead = seg_start;
             let join_previous =
                 pi > 0 && !phrases[pi - 1].is_seg_end && phrases[pi - 1].pause_ms.is_none();
             let trail_len =
@@ -675,22 +676,29 @@ impl SynthEngine {
             last_trail = trail_len;
             if pi + 1 < phrases.len() {
                 let next = &phrases[pi + 1];
-                let silence = if ph.is_seg_end {
-                    let gap = scaled_gap_samples(
-                        ph.segment_gap_ms as f64,
-                        self.pack.sample_rate,
-                        params,
-                        style,
-                    );
-                    let lead = scale_samples(self.boundary_len(next, true), next.rate(params.rate));
-                    gap.saturating_sub(trail_len).saturating_sub(lead)
+                let gap_ms = if ph.is_seg_end {
+                    ph.segment_gap_ms
                 } else {
-                    let gap_ms = ph.pause_ms.unwrap_or(0);
-                    let gap =
-                        scaled_gap_samples(gap_ms as f64, self.pack.sample_rate, params, style);
-                    gap.saturating_sub(trail_len)
+                    ph.pause_ms.unwrap_or(0)
                 };
-                sink.push_silence(silence)?;
+                let gap = scaled_gap_samples(gap_ms as f64, self.pack.sample_rate, params, style);
+                let remaining = gap.saturating_sub(trail_len);
+                // Include the natural onset when the pause has room for it.
+                // A short comma or a streaming split must not gain a full lead-in.
+                let lead = if ph.is_seg_end || remaining > 0 {
+                    scale_samples(
+                        self.boundary_len(next, true),
+                        next.boundary_rate(params.rate),
+                    )
+                } else {
+                    0
+                };
+                emit_lead = ph.is_seg_end || (lead > 0 && remaining >= 4 * lead / 5);
+                sink.push_silence(if emit_lead {
+                    remaining.saturating_sub(lead)
+                } else {
+                    remaining
+                })?;
             }
         }
         Ok(last_trail)
@@ -737,6 +745,15 @@ impl SynthEngine {
                 .boundary_cid(&raw, true)
                 .map(|id| u.rec_start(id) + u.rec_dur(id));
         }
+        let mut trimmed_closure = 0;
+        let letter = matches!(
+            ph.character_contour,
+            Some(
+                CharacterContour::OpenLetter
+                    | CharacterContour::HighLetter
+                    | CharacterContour::LowLetter
+            )
+        );
         let n = ph.chars.len();
         for pi in 0..n {
             if let Some(c) = cancel {
@@ -803,6 +820,9 @@ impl SynthEngine {
                     tgt *= 0.68;
                 }
                 sc.sel.preferred_start = previous_end;
+                let held_sound = letter
+                    && (selector::is_vowel_raw(cur as char)
+                        || matches!(cur, b'm' | b'n' | b'l' | b'L' | b'j'));
                 let alternatives = selector::half_candidates(
                     u,
                     &sc.left_ids,
@@ -811,7 +831,7 @@ impl SynthEngine {
                     0.06,
                     0.55,
                     0.04,
-                    6,
+                    if held_sound { 18 } else { 6 },
                     &mut sc.sel,
                 );
                 let mut selected = None;
@@ -829,16 +849,24 @@ impl SynthEngine {
                     let mut cost = candidate.cost;
                     self.pack
                         .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+                    if held_sound {
+                        cost += sustained_level_cost(&sc.unit_pcm);
+                    }
                     if voiced_join && previous_end != Some(u.rec_start(choice.cid_l)) {
                         let head = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, true);
                         cost += 0.10 * tail.distance(head);
                     }
-                    if !choice.paired {
+                    if !choice.paired || held_sound {
                         let left_edge = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, false);
                         self.pack
                             .fill_unit(choice.cid_r, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
-                        let right_edge = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, true);
-                        cost += 0.18 * left_edge.distance(right_edge);
+                        if held_sound {
+                            cost += sustained_level_cost(&sc.unit_pcm);
+                        }
+                        if !choice.paired {
+                            let right_edge = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, true);
+                            cost += 0.18 * left_edge.distance(right_edge);
+                        }
                     }
                     if selected.as_ref().map_or(true, |(best, _)| cost < *best) {
                         selected = Some((cost, choice));
@@ -848,9 +876,19 @@ impl SynthEngine {
                     self.pack
                         .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
                     let start = u.rec_start(choice.cid_l);
+                    // A long stop closure may contain the tail of a previous
+                    // sound. Keep the release and move excess time into the vowel.
+                    if letter && pi == 0 && matches!(cur, b'P' | b'p' | b'K' | b'k' | b'T' | b't') {
+                        let excess = f64::from(choice.dur_l) + f64::from(choice.dur_r) - tgt;
+                        if excess > 300.0 {
+                            trimmed_closure = ((excess * sr as f64 / 10000.0) as usize)
+                                .min(sc.unit_pcm.len().saturating_sub(sr as usize / 200));
+                        }
+                    }
+                    let skip = if pi == 0 { trimmed_closure } else { 0 };
                     psola::join_segment(
                         &mut phrase,
-                        &sc.unit_pcm,
+                        &sc.unit_pcm[skip..],
                         sr,
                         previous_end == Some(start),
                         &mut sc.join,
@@ -875,7 +913,17 @@ impl SynthEngine {
         let trail_len = phrase.len() - trail_start;
         let speech_start = spans.first().map(|s| s.start).unwrap_or(0);
         let speech_end = spans.last().map(|s| s.end).unwrap_or(phrase.len());
-        let speech_len = speech_end.saturating_sub(speech_start).max(1);
+        // A final unvoiced consonant cannot carry the end of a pitch
+        // movement. Finish the contour while there are still vocal cycles.
+        let pitch_end = if ph.is_seg_end && ph.character_contour.is_none() {
+            ph.chars
+                .iter()
+                .rposition(|&c| selector::is_voiced_raw(c))
+                .map_or(speech_end, |i| spans[i].end)
+        } else {
+            speech_end
+        };
+        let speech_len = pitch_end.saturating_sub(speech_start).max(1);
         if std::env::var_os("ZARYA_DEBUG").is_some() {
             eprintln!(
                 "phrase offset={} len={} speech={}..{} q={} spans={:?}",
@@ -924,8 +972,21 @@ impl SynthEngine {
                 &mut sc.group_shape,
             );
         }
-        let rate = ph.rate(params.rate);
-        if (rate - 1.0).abs() > 0.001 {
+        let mut rate = ph.rate(params.rate);
+        if trimmed_closure > 0 {
+            rate *= sc.group_shape.len() as f32 / (sc.group_shape.len() + trimmed_closure) as f32;
+        }
+        if ph.character_contour.is_some() && (rate - params.rate).abs() > 0.001 {
+            psola::scale_character(
+                &sc.group_shape,
+                sr,
+                rate,
+                params.rate,
+                speech_start..speech_end,
+                &mut sc.group,
+            );
+            std::mem::swap(&mut sc.group, &mut sc.group_shape);
+        } else if (rate - 1.0).abs() > 0.001 {
             psola::time_scale_into(&sc.group_shape, sr, rate, &mut sc.group);
             std::mem::swap(&mut sc.group, &mut sc.group_shape);
         }
@@ -952,14 +1013,14 @@ impl SynthEngine {
             let nominal = self.pack.output_gain * self.pack.character_gain;
             let correction = (target / (rms * nominal).max(1.0))
                 .powf(0.90)
-                .clamp(0.65, 2.8);
+                .clamp(0.65, 3.5);
             self.pack.character_gain * correction
         } else {
             1.0
         };
         style::apply_output_at_rate(
             &mut sc.group_shape,
-            params.volume * self.pack.output_gain * character_gain,
+            params.volume.max(1.0) * self.pack.output_gain * character_gain,
             params.tone,
             sr,
         );
@@ -970,35 +1031,34 @@ impl SynthEngine {
             !join_previous,
             ph.is_seg_end || ph.pause_ms.is_some(),
         );
+        // Attenuate after peak control. Otherwise the limiter cancels
+        // changes to the volume slider for loud speech and short letters.
+        if params.volume < 1.0 {
+            for sample in &mut sc.group_shape {
+                *sample = (f32::from(*sample) * params.volume).round() as i16;
+            }
+        }
         if let Some(c) = cancel {
             if c.load(Ordering::Relaxed) {
                 return Err(SynthError::Cancelled);
             }
         }
         sink.push_audio(&sc.group_shape, sr, join_previous, &mut sc.join)?;
-        Ok(scale_samples(trail_len, rate))
+        Ok(scale_samples(trail_len, ph.boundary_rate(params.rate)))
     }
 
     fn boundary_cid(&self, raw: &[u8], at_start: bool) -> Option<u32> {
         let u = &self.pack.unitdb;
-        let cur = b'#';
-        if at_start {
-            let right_ph = raw.get(1).copied().unwrap_or(0);
-            let r = u.lookup(cur, 0, right_ph, true);
-            if let Some(&c) = r.first() {
-                Some(c)
-            } else {
-                u.lookup(cur, 0, right_ph, false).first().copied()
-            }
+        let (left, right) = if at_start {
+            (0, *raw.get(1)?)
         } else {
-            let left_ph = raw.get(raw.len().saturating_sub(2)).copied().unwrap_or(0);
-            let l = u.lookup(cur, left_ph, 0, false);
-            if let Some(&c) = l.first() {
-                Some(c)
-            } else {
-                u.lookup(cur, left_ph, 0, true).first().copied()
-            }
-        }
+            (*raw.get(raw.len().checked_sub(2)?)?, 0)
+        };
+        // The right half of the initial pause and the left half of the
+        // final pause are adjacent to speech. Older packs may omit one.
+        [!at_start, at_start]
+            .into_iter()
+            .find_map(|left_half| u.lookup(b'#', left, right, left_half).first().copied())
     }
 
     fn boundary_len(&self, ph: &Phrase, at_start: bool) -> usize {
@@ -1073,6 +1133,14 @@ enum CharacterContour {
 }
 
 impl Phrase {
+    fn boundary_rate(&self, user_rate: f32) -> f32 {
+        if self.character_contour.is_some() {
+            user_rate
+        } else {
+            self.rate(user_rate)
+        }
+    }
+
     fn rate(&self, user_rate: f32) -> f32 {
         let english_fraction = self.english_count as f32 / self.chars.len().max(1) as f32;
         // The accented English inventory uses shorter approximated phone
@@ -1198,6 +1266,14 @@ fn scale_samples(samples: usize, rate: f32) -> usize {
     (samples as f64 / rate as f64).round() as usize
 }
 
+// A weak half of a sustained sound makes an isolated letter fade out.
+// Prefer usable level in both halves, with no reward for louder peaks.
+fn sustained_level_cost(samples: &[i16]) -> f64 {
+    let energy = samples.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
+    let rms = (energy / samples.len().max(1) as f64).sqrt();
+    0.40 * (4800.0 / rms.max(1.0)).ln().clamp(0.0, 1.5)
+}
+
 fn phrase_seed(ph: &Phrase) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for &c in &ph.chars {
@@ -1214,6 +1290,24 @@ fn phrase_seed(ph: &Phrase) -> u32 {
         1
     } else {
         h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phrase_edges_use_the_half_next_to_speech() {
+        let Some(pack) = std::env::var_os("ZARYA_TEST_PACK") else {
+            return;
+        };
+        let engine = SynthEngine::open(Path::new(&pack)).unwrap();
+        let u = &engine.pack.unitdb;
+        let start = u.lookup(b'#', 0, b'a', false);
+        let end = u.lookup(b'#', b'a', 0, true);
+        assert_eq!(engine.boundary_cid(b"#a#", true), Some(start[0]));
+        assert_eq!(engine.boundary_cid(b"#a#", false), Some(end[0]));
     }
 }
 
@@ -1277,11 +1371,14 @@ fn pitch_target(
     } else if ph.question {
         // The Russian question accent is carried by a stressed vowel.
         // After the accent, the contour returns toward the base pitch.
-        let accent = spans
+        let last_stress = spans
             .iter()
-            .rev()
-            .find(|sp| sp.stressed && sp.end > sp.start)
-            .map(|sp| {
+            .rposition(|sp| sp.stressed && sp.end > sp.start);
+        let final_accent = last_stress
+            .is_some_and(|i| !ph.chars[i + 1..].iter().any(|&c| selector::is_vowel_raw(c)));
+        let accent = last_stress
+            .map(|i| {
+                let sp = &spans[i];
                 ((0.5 * (sp.start + sp.end) as f64 - speech_start) / speech_len).clamp(0.0, 1.0)
                     as f32
             })
@@ -1298,14 +1395,27 @@ fn pitch_target(
             ['S', 't', 'o'] | ['k', 't', 'o'] | ['k', 'a', 'k'] | ['g', 'D', 'e']
         );
         if wh_word {
-            contour([1.13, 1.08, 1.02, 0.98, 0.90, 0.85, 0.82, 0.78], pos)
+            contour([0.87, 0.84, 0.81, 0.79, 0.77, 0.76, 0.76, 0.75], pos)
         } else if ph.english_count == ph.chars.len() {
             // English questions carry a later accent and sustain the final rise.
             contour([0.96, 1.01, 1.04, 1.00, 0.99, 1.04, 1.12, 1.18], pos) + 0.36 * emphasis
+        } else if final_accent
+            && !(short
+                && ph.ends.get(2) == Some(&true)
+                && matches!(ph.chars.get(..3), Some(['k', 'a', 'k' | 'g'])))
+        {
+            // With no post-tonic syllable, the question can end at its peak.
+            let onset = last_stress.map_or(0.7, |i| {
+                ((spans[i].start as f64 - speech_start) / speech_len) as f32
+            });
+            let start = (onset - 0.08).clamp(0.32, 0.78);
+            let t = ((pos - start) / (1.0 - start) * 1.35).clamp(0.0, 1.0);
+            contour([0.99, 1.02, 1.02, 0.99, 0.98, 0.96, 1.0, 1.02], pos)
+                + 0.62 * t * t * (3.0 - 2.0 * t)
         } else if short {
-            contour([1.00, 1.03, 1.04, 1.05, 1.00, 0.91, 0.81, 0.74], pos) + 0.48 * emphasis
+            contour([1.00, 1.03, 1.04, 1.05, 1.00, 0.91, 0.81, 0.74], pos) + 0.57 * emphasis
         } else {
-            contour([0.98, 1.02, 1.02, 1.02, 1.02, 1.03, 1.0, 0.86], pos) + 0.44 * emphasis
+            contour([1.01, 1.05, 1.02, 1.02, 1.02, 1.03, 0.94, 0.74], pos) + 0.54 * emphasis
         }
     } else if ph.exclaim {
         contour([1.10, 1.02, 0.97, 0.99, 0.96, 0.98, 0.83, 0.76], pos)
@@ -1314,11 +1424,15 @@ fn pitch_target(
     } else if ph.english_count == ph.chars.len() {
         contour([1.01, 1.05, 1.03, 1.00, 1.02, 1.10, 0.96, 0.77], pos)
     } else {
-        contour([1.04, 1.07, 1.02, 1.03, 1.05, 0.98, 0.84, 0.76], pos)
+        contour([1.02, 1.06, 1.00, 1.01, 1.04, 0.95, 0.78, 0.71], pos)
     };
     let mut bump = 0.0f32;
     if ph.character_contour.is_none() {
-        let weight = if ph.question { 0.045 } else { 0.085 };
+        let weight = if ph.question {
+            0.045
+        } else {
+            0.085 * (4.0 * (1.0 - pos)).min(1.0)
+        };
         for sp in spans {
             if sp.stressed && sp.end > sp.start {
                 let center = 0.5 * (sp.start + sp.end) as f64;
@@ -1333,8 +1447,7 @@ fn pitch_target(
     (base_f0 * (shape + bump) * pitch_mul).clamp(60.0, 500.0)
 }
 
-fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
-    let symbol = crate::characters::isolated_symbol(text).and_then(|c| c.to_lowercase().next());
+fn character_profile(symbol: Option<char>) -> (Option<CharacterContour>, f32) {
     let character_contour = symbol.map(|c| match c {
         '2' | '8' | '9' => CharacterContour::RisingDigit,
         '0'..='9' => CharacterContour::Digit,
@@ -1353,10 +1466,15 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
         Some('л') => 1.02,
         Some('н' | 'n' | 'п') => 0.95,
         Some('(' | ')' | '[' | ']' | '{' | '}') => 0.94,
-        Some('ю' | 'u') => 0.68,
+        Some('ю' | 'u') => 0.66,
         Some('ж' | 'щ' | 'v' | 'r' | 'y' | '0') => 0.79,
         Some('ч') => 1.12,
-        Some('а' | 'о' | 'у' | 'э' | 'к' | 'т' | 'и' | 'e' | '5') => 1.0,
+        Some('а' | 'к' | 'т' | 'e') => 1.0,
+        Some('о' | 'у' | 'э' | 'и') => 0.96,
+        Some('5') => 1.07,
+        Some('б' | 'в' | 'е' | 'з' | 'ш' | 'a' | 'b' | 'c' | 'd' | 'g' | 't' | '7' | '8') => {
+            0.82
+        }
         Some('p' | 'q' | '3' | '4' | '6' | '9') => 0.96,
         Some('£') => 0.8,
         Some('!' | '%' | '&' | '=' | '\\' | ',' | '\'' | '/' | '<' | '>' | '|') => 0.94,
@@ -1364,6 +1482,11 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
         Some(c) if c.is_ascii_alphanumeric() || matches!(c, 'а'..='я' | 'ё') => 0.88,
         _ => 1.0,
     };
+    (character_contour, articulation)
+}
+
+fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
+    let symbol = crate::characters::isolated_symbol(text).and_then(|c| c.to_lowercase().next());
     let segs = g2p::plan_segments(text, dict);
     let mut phrases: Vec<Phrase> = Vec::new();
     for plan in &segs {
@@ -1434,6 +1557,11 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                 };
                 let at_boundary = end == chars.len();
                 let is_last = fi + 1 == nf && at_boundary;
+                let letter = features[start].spelled.filter(|&c| {
+                    features[start..end].iter().all(|f| f.spelled == Some(c))
+                        && !ends[start..end - 1].contains(&true)
+                });
+                let (character_contour, articulation) = character_profile(symbol.or(letter));
                 phrases.push(Phrase {
                     chars: chars[start..end].to_vec(),
                     ends: ends[start..end].to_vec(),

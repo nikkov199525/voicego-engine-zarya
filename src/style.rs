@@ -69,7 +69,7 @@ pub struct StyleConfig {
     pub pitch_semitones: f32,
     /// Formant envelope frequency-axis warp (1.0 neutral, >1 higher formants).
     pub formant_scale: f32,
-    /// Low shelf gain in dB centred around 200 Hz.
+    /// Low shelf gain in dB centred around 250 Hz.
     pub eq_low_db: f32,
     /// Presence peak gain in dB centred around 3 kHz.
     pub eq_presence_db: f32,
@@ -685,7 +685,7 @@ pub fn formant_warp(buf: &mut [i16], sr: u32, scale: f32) {
 }
 
 // ---------------------------------------------------------------------------
-// Biquad EQ (low shelf ~200 Hz, presence peak ~3 kHz, high shelf ~5 kHz)
+// Biquad EQ (low shelf ~250 Hz, presence peak ~3 kHz, high shelf ~5 kHz)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
@@ -794,7 +794,8 @@ pub fn apply_eq(buf: &mut [i16], sr: u32, cfg: &StyleConfig) {
     {
         return;
     }
-    let mut low = Biquad::low_shelf(sr as f32, 200.0, cfg.eq_low_db);
+    // Cover the voice's fundamental through its ordinary sentence range.
+    let mut low = Biquad::low_shelf(sr as f32, 250.0, cfg.eq_low_db);
     let mut presence = Biquad::peaking(sr as f32, 3000.0, 1.2, cfg.eq_presence_db);
     let mut high = Biquad::high_shelf(sr as f32, 5000.0, cfg.eq_high_db);
     let mut samples: Vec<_> = buf
@@ -954,7 +955,7 @@ pub fn apply_output(buf: &mut [i16], gain: f32, tone: f32) {
 
 pub(crate) fn apply_output_at_rate(buf: &mut [i16], gain: f32, tone: f32, sr: u32) {
     let gain = if gain.is_finite() {
-        gain.clamp(0.0, 4.0)
+        gain.clamp(0.0, 8.0)
     } else {
         1.0
     };
