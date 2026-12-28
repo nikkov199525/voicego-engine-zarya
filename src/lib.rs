@@ -9,6 +9,7 @@ pub mod characters;
 mod english;
 pub mod ffi;
 pub mod g2p;
+mod path_selection;
 pub mod psola;
 pub mod selector;
 pub mod simd;

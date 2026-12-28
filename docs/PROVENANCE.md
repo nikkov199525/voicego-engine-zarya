@@ -17,9 +17,10 @@ The synthesis engine uses:
 - duration/weight constants fitted numerically to reference utterance
   measurements (small numeric coefficients only — no audio samples or
   reference recordings are embedded);
-- original unit selection scoring, phase-aligned Hann/COLA concatenation and
-  TD-PSOLA around a fixed voice base F0 (215 Hz) and pitch-preserving waveform
-  similarity overlap-add time scaling;
+- original phrase-level unit selection and local fallback scoring, phase-aligned
+  Hann/COLA concatenation, relative TD-PSOLA pitch control, explicit contours
+  for character names and pitch-preserving waveform similarity overlap-add
+  time scaling with multi-resolution alignment;
 - original streaming/sink logic and C ABI wrappers;
 - original bounded persona DSP: cepstrally smoothed STFT spectral-envelope
   formant warp, RBJ-style biquad low-shelf/presence/high-shelf EQ,
