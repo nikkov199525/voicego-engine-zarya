@@ -122,7 +122,8 @@ rendering bypasses the optional style effects and applies the voice's calibrated
 output gain. Isolated character names have an optional additional gain.
 All stages are deterministic and safe
 for streaming, cancellation and sentence-parallel synthesis; output peaks stay
-below full scale (`<= 0.99`, no hard clips).
+below full scale (absolute peak at most 24000 in S16). A phrase-local peak
+envelope reduces gain smoothly around loud peaks before rounding to PCM.
 
 ## Dictionaries
 

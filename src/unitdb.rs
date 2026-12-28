@@ -1,6 +1,6 @@
 //! Binary unit database for Zarya voice packs.
 //!
-//! Layout (all integers little-endian, payload starts at 0x90):
+//! Layout (all integers little-endian):
 //!   nA keys + offsets (left-half context index)
 //!   nC candidate ids (left half)
 //!   nD keys + offsets (right-half context index)
@@ -29,34 +29,31 @@ pub struct UnitDb {
     f_off: usize,
     rec10_off: usize,
     rec20_off: usize,
-    rec20_size: usize,
     pub nrec: usize,
 }
 
-const PAY: usize = 0x90;
-const N_A: usize = 0x9a7b;
-const A_OFF: usize = PAY;
-const B_OFF: usize = PAY + 0x269ec;
-const C_OFF: usize = PAY + 0x4d3d8;
-const N_C: usize = 0xa7d89;
-const N_D: usize = 0x9a85;
-const D_OFF: usize = PAY + 0x2ec9fc;
-const E_OFF: usize = PAY + 0x313410;
-const F_OFF: usize = PAY + 0x339e24;
-const N_F: usize = 0xae8ce;
-const NREC_OFF: usize = PAY + 0x5f415c;
-const REC10_OFF: usize = PAY + 0x5f4160;
+const PHONE_CODES: u32 = 89;
+const WILDCARD: u32 = PHONE_CODES - 1;
+const MAX_CONTEXT: u32 = PHONE_CODES.pow(3) - 1;
+const INDEX_MAGIC: &[u8; 8] = b"ZARYAUB1";
+const RECORD_FEATURE_BYTES: usize = 10;
+const RECORD_BYTES: usize = 20;
+const LEGACY_HEADER_LENGTH_FIELD: usize = 4 + 8 + 8;
+const LEGACY_SYNTHETIC_HEADER_BYTES: usize = 144;
+
+struct Index {
+    keys: Vec<u32>,
+    offsets: Vec<u32>,
+    candidates: usize,
+    count: usize,
+}
 
 fn u32_at(d: &[u8], off: usize) -> Result<u32, String> {
-    if off + 4 > d.len() {
-        return Err(format!("unitdb truncated at {off:#x}"));
-    }
-    Ok(u32::from_le_bytes([
-        d[off],
-        d[off + 1],
-        d[off + 2],
-        d[off + 3],
-    ]))
+    let bytes = off
+        .checked_add(4)
+        .and_then(|end| d.get(off..end))
+        .ok_or_else(|| format!("unitdb truncated at byte {off}"))?;
+    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
 fn read_u32_vec(d: &[u8], off: usize, n: usize) -> Result<Vec<u32>, String> {
@@ -74,6 +71,159 @@ fn read_u32_vec(d: &[u8], off: usize, n: usize) -> Result<Vec<u32>, String> {
     Ok(v)
 }
 
+fn take_index(
+    data: &[u8],
+    pos: usize,
+    keys_count: usize,
+    candidate_count: usize,
+) -> Result<(Index, usize), String> {
+    let keys = read_u32_vec(data, pos, keys_count)?;
+    let offsets_pos = pos + 4 * keys_count;
+    let offsets = read_u32_vec(data, offsets_pos, keys_count)?;
+    let candidates = offsets_pos + 4 * keys_count;
+    let end = candidate_count
+        .checked_mul(4)
+        .and_then(|n| candidates.checked_add(n))
+        .filter(|&end| end <= data.len())
+        .ok_or("unitdb candidate list is truncated")?;
+    if keys.windows(2).any(|p| p[0] >= p[1])
+        || keys.last().is_some_and(|&key| key > MAX_CONTEXT)
+        || offsets.first().is_some_and(|&offset| offset != 0)
+        || offsets.windows(2).any(|p| p[0] > p[1])
+        || offsets
+            .last()
+            .is_some_and(|&offset| offset as usize >= candidate_count)
+        || (keys.is_empty() && candidate_count != 0)
+    {
+        return Err("invalid unitdb context index".into());
+    }
+    Ok((
+        Index {
+            keys,
+            offsets,
+            candidates,
+            count: candidate_count,
+        },
+        end,
+    ))
+}
+
+/// In the legacy index, the sorted context keys end where the first offset
+/// (zero) begins. The last wildcard list contains sequential record ids.
+fn legacy_index_prefix(data: &[u8], start: usize) -> Result<(usize, usize, usize), String> {
+    let mut previous = u32_at(data, start)?;
+    if previous > MAX_CONTEXT {
+        return Err("invalid first unitdb context key".into());
+    }
+    let mut count = 1;
+    while count <= MAX_CONTEXT as usize {
+        let next = u32_at(data, start + count * 4)?;
+        if next == 0 {
+            break;
+        }
+        if next <= previous || next > MAX_CONTEXT {
+            return Err("invalid legacy unitdb key ordering".into());
+        }
+        previous = next;
+        count += 1;
+    }
+    let offsets = read_u32_vec(data, start + count * 4, count)?;
+    if offsets.first() != Some(&0) || offsets.windows(2).any(|p| p[0] > p[1]) {
+        return Err("invalid legacy unitdb offsets".into());
+    }
+    let candidates = start + count * 8;
+    let last_list = (*offsets.last().unwrap() as usize)
+        .checked_mul(4)
+        .and_then(|n| candidates.checked_add(n))
+        .ok_or("legacy unitdb last list overflow")?;
+    Ok((count, candidates, last_list))
+}
+
+fn sequential_ids_end(data: &[u8], start: usize) -> Result<usize, String> {
+    let mut previous = u32_at(data, start)?;
+    let mut pos = start + 4;
+    loop {
+        let next = u32_at(data, pos)?;
+        if previous.checked_add(1) != Some(next) {
+            return Ok(pos);
+        }
+        previous = next;
+        pos += 4;
+    }
+}
+
+fn read_legacy(data: &[u8]) -> Result<(Index, Index, usize, usize), String> {
+    let start = u32_at(data, LEGACY_HEADER_LENGTH_FIELD)? as usize;
+    if start < LEGACY_HEADER_LENGTH_FIELD + 4 || start % 4 != 0 {
+        return Err("invalid unitdb header length".into());
+    }
+    let (left_keys, left_candidates, left_last) = legacy_index_prefix(data, start)?;
+    let right_start = sequential_ids_end(data, left_last)?;
+    let (left, _) = take_index(data, start, left_keys, (right_start - left_candidates) / 4)?;
+    let (right_keys, right_candidates, right_last) = legacy_index_prefix(data, right_start)?;
+    // The highest candidate id is followed by the total record count,
+    // then the feature block. The count completes the final sequence.
+    let record_start = sequential_ids_end(data, right_last)?;
+    let count_pos = record_start
+        .checked_sub(4)
+        .filter(|&p| p > right_last)
+        .ok_or("legacy unitdb record count is missing")?;
+    let nrec = u32_at(data, count_pos)? as usize;
+    let (right, _) = take_index(
+        data,
+        right_start,
+        right_keys,
+        (count_pos - right_candidates) / 4,
+    )?;
+    Ok((left, right, nrec, record_start))
+}
+
+/// Older generated test packs used padded key and candidate tables. The
+/// padding has explicit sentinel values, so it remains possible to read
+/// these packs without relying on fixed table lengths.
+fn read_padded_index(data: &[u8], start: usize) -> Result<(Index, usize), String> {
+    let mut used = 0;
+    while u32_at(data, start + used * 4)? <= MAX_CONTEXT {
+        used += 1;
+    }
+    let mut padded = used;
+    while u32_at(data, start + padded * 4)? == u32::MAX {
+        padded += 1;
+    }
+    if used == 0 || padded == used {
+        return Err("invalid padded unitdb key table".into());
+    }
+    let keys = read_u32_vec(data, start, used)?;
+    let offsets = read_u32_vec(data, start + padded * 4, used)?;
+    let candidates = start + padded * 8;
+    let mut end = candidates;
+    while u32_at(data, end)? == 0 {
+        end += 4;
+    }
+    let count = (end - candidates) / 4;
+    if keys.windows(2).any(|p| p[0] >= p[1])
+        || offsets.first() != Some(&0)
+        || offsets.windows(2).any(|p| p[0] > p[1])
+        || offsets.last().is_some_and(|&o| o as usize >= count)
+    {
+        return Err("invalid padded unitdb offsets".into());
+    }
+    // Ignore the old zero padding after the usable candidate records.
+    let count = u32_at(data, start + (padded + used) * 4)? as usize;
+    if count > (end - candidates) / 4 || offsets.last().is_some_and(|&o| o as usize >= count) {
+        return Err("invalid padded unitdb candidate count".into());
+    }
+    Ok((
+        Index {
+            keys,
+            offsets,
+            candidates,
+            count,
+        },
+        end,
+    ))
+}
+
 impl UnitDb {
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -81,19 +231,32 @@ impl UnitDb {
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
-        if data.len() < REC10_OFF {
-            return Err(format!("unitdb too small: {} bytes", data.len()));
-        }
-        let nrec = u32_at(&data, NREC_OFF)? as usize;
-        let rec10_off = REC10_OFF;
+        let (left, right, nrec, rec10_off) = if data.starts_with(INDEX_MAGIC) {
+            let mut fields = INDEX_MAGIC.len();
+            let sizes = read_u32_vec(&data, fields, 5)?;
+            fields += 5 * 4;
+            let (left, next) = take_index(&data, fields, sizes[0] as usize, sizes[1] as usize)?;
+            let (right, next) = take_index(&data, next, sizes[2] as usize, sizes[3] as usize)?;
+            (left, right, sizes[4] as usize, next)
+        } else if data.starts_with(&[255, 254, 0, 0]) {
+            read_legacy(&data)?
+        } else if data
+            .get(..LEGACY_SYNTHETIC_HEADER_BYTES)
+            .is_some_and(|h| h.iter().all(|&b| b == 0))
+        {
+            let (left, next) = read_padded_index(&data, LEGACY_SYNTHETIC_HEADER_BYTES)?;
+            let (right, next) = read_padded_index(&data, next)?;
+            (left, right, u32_at(&data, next)? as usize, next + 4)
+        } else {
+            return Err("unrecognized unitdb header".into());
+        };
         let rec20_off = nrec
-            .checked_mul(10)
+            .checked_mul(RECORD_FEATURE_BYTES)
             .and_then(|size| size.checked_add(3))
             .and_then(|size| rec10_off.checked_add(size & !3))
             .ok_or_else(|| format!("unitdb record count overflow: {nrec}"))?;
-        let rec20_size = 20usize;
         if nrec
-            .checked_mul(rec20_size)
+            .checked_mul(RECORD_BYTES)
             .and_then(|size| rec20_off.checked_add(size))
             .map_or(true, |e| e > data.len())
         {
@@ -101,31 +264,27 @@ impl UnitDb {
                 "unitdb record block out of range nrec={nrec} rec20={rec20_off:#x}"
             ));
         }
-        let keys_a = read_u32_vec(&data, A_OFF, N_A)?;
-        let offs_a = read_u32_vec(&data, B_OFF, N_A)?;
-        let keys_d = read_u32_vec(&data, D_OFF, N_D)?;
-        let offs_d = read_u32_vec(&data, E_OFF, N_D)?;
-        for (keys, offsets, limit) in [(&keys_a, &offs_a, N_C), (&keys_d, &offs_d, N_F)] {
-            if keys.windows(2).any(|p| p[0] > p[1])
-                || offsets.windows(2).any(|p| p[0] > p[1])
-                || offsets.last().is_some_and(|&o| o as usize > limit)
+        for index in [&left, &right] {
+            let records = &data[index.candidates..index.candidates + index.count * 4];
+            if records
+                .chunks_exact(4)
+                .any(|record| u32::from_le_bytes(record.try_into().unwrap()) as usize >= nrec)
             {
-                return Err("unitdb context index is not sorted or has invalid offsets".into());
+                return Err("unitdb candidate refers to an absent record".into());
             }
         }
         Ok(Self {
             data,
-            keys_a,
-            offs_a,
-            keys_d,
-            offs_d,
-            n_c: N_C,
-            n_f: N_F,
-            c_off: C_OFF,
-            f_off: F_OFF,
+            keys_a: left.keys,
+            offs_a: left.offsets,
+            keys_d: right.keys,
+            offs_d: right.offsets,
+            n_c: left.count,
+            n_f: right.count,
+            c_off: left.candidates,
+            f_off: right.candidates,
             rec10_off,
             rec20_off,
-            rec20_size,
             nrec,
         })
     }
@@ -143,7 +302,7 @@ impl UnitDb {
             };
         }
         let p10 = self.rec10_off + ci * 10;
-        let p20 = self.rec20_off + ci * self.rec20_size;
+        let p20 = self.rec20_off + ci * RECORD_BYTES;
         let mut rec10 = [0u8; 10];
         if p10 + 10 <= self.data.len() {
             rec10.copy_from_slice(&self.data[p10..p10 + 10]);
@@ -172,7 +331,7 @@ impl UnitDb {
         if ci >= self.nrec {
             return 0;
         }
-        let p20 = self.rec20_off + ci * self.rec20_size;
+        let p20 = self.rec20_off + ci * RECORD_BYTES;
         ((self.data[p20 + 4] as u32) << 4) | ((self.data[p20 + 5] as u32) >> 4)
     }
 
@@ -182,7 +341,7 @@ impl UnitDb {
         if ci >= self.nrec {
             return 0;
         }
-        let p20 = self.rec20_off + ci * self.rec20_size;
+        let p20 = self.rec20_off + ci * RECORD_BYTES;
         let raw = u32::from_le_bytes([
             self.data[p20],
             self.data[p20 + 1],
@@ -245,10 +404,10 @@ impl UnitDb {
     ) {
         out.clear();
         let co = |b: u8| -> u32 {
-            if b < 0x23 {
-                88
+            if b < b'#' {
+                WILDCARD
             } else {
-                (b - 0x23).min(88) as u32
+                u32::from(b - b'#').min(WILDCARD)
             }
         };
         let cl = co(left);
@@ -258,7 +417,7 @@ impl UnitDb {
             (
                 &self.keys_a[..],
                 &self.offs_a[..],
-                N_A,
+                self.keys_a.len(),
                 self.c_off,
                 self.n_c,
             )
@@ -266,18 +425,19 @@ impl UnitDb {
             (
                 &self.keys_d[..],
                 &self.offs_d[..],
-                N_D,
+                self.keys_d.len(),
                 self.f_off,
                 self.n_f,
             )
         };
-        let context = 89 * (89 * cl + cc) + cr;
+        let key = |left, right| PHONE_CODES * (PHONE_CODES * left + cc) + right;
+        let context = key(cl, cr);
         let one_wildcard = if left_half {
-            89 * (89 * cl + cc) + 88
+            key(cl, WILDCARD)
         } else {
-            89 * (89 * 88 + cc) + cr
+            key(WILDCARD, cr)
         };
-        let both_wildcard = 89 * cc + 0xaa330;
+        let both_wildcard = key(WILDCARD, WILDCARD);
         let fallbacks = [context, one_wildcard, both_wildcard];
         for (index, key) in fallbacks.into_iter().enumerate() {
             if fallbacks[..index].contains(&key) {

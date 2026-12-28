@@ -41,8 +41,13 @@ pub struct Segment {
 
 pub(crate) struct PlannedSegment {
     pub segment: Segment,
-    /// True for phones from a Latin-script word, false for Russian and pauses.
-    pub english: Vec<bool>,
+    pub features: Vec<PhoneFeatures>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PhoneFeatures {
+    pub english: bool,
+    pub stressed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -794,8 +799,8 @@ pub fn builtin_dictionary() -> Dictionary {
         ("говорит", 2),
         ("говорят", 2),
         ("хорошо", 2),
-        ("хороший", 2),
-        ("хорошего", 2),
+        ("хороший", 1),
+        ("хорошего", 1),
         ("пожалуйста", 1),
         ("спасибо", 1),
         ("извините", 2),
@@ -820,7 +825,7 @@ pub fn builtin_dictionary() -> Dictionary {
         ("правильно", 0),
         ("говорю", 2),
         ("поняла", 2),
-        ("понял", 1),
+        ("понял", 0),
         ("большая", 1),
         ("честь", 0),
         ("добрый", 0),
@@ -828,7 +833,7 @@ pub fn builtin_dictionary() -> Dictionary {
         ("господин", 2),
         ("прошу", 1),
         ("прости", 1),
-        ("простите", 2),
+        ("простите", 1),
         ("красотка", 1),
         ("любимый", 1),
         ("любимая", 1),
@@ -1017,8 +1022,8 @@ pub fn builtin_dictionary() -> Dictionary {
         ("семнадцатый", 1),
         ("восемнадцатый", 2),
         ("девятнадцатый", 2),
-        ("двадцатый", 0),
-        ("тридцатый", 0),
+        ("двадцатый", 1),
+        ("тридцатый", 1),
         ("сороковой", 3),
         ("пятидесятый", 3),
         ("шестидесятый", 3),
@@ -2118,7 +2123,12 @@ fn stress_of_word_ctx(
         return Some(0);
     }
     // Rule heuristics.
-    if word.ends_with("ение") || word.ends_with("ание") || word.ends_with("яние") {
+    if [
+        "ение", "ание", "яние", "ения", "ания", "яния", "ении", "ании", "янии",
+    ]
+    .iter()
+    .any(|ending| word.ends_with(ending))
+    {
         // stress on the suffix vowel before -ние (е/а/я)
         let idx = vpos.len().saturating_sub(3);
         return Some(idx);
@@ -2145,19 +2155,10 @@ fn stress_of_word_ctx(
             }
         }
     }
-    if word.ends_with("ой") && vpos.len() >= 2 {
-        // adjectives/verbs like большой, простой, тобой
-        return Some(vpos.len() - 1);
-    }
-    // Fallback: Russian words ending in -о often have final stress (кино, окно).
-    if word.ends_with('о') && vpos.len() >= 2 {
-        return Some(vpos.len() - 1);
-    }
     // Suffix-based stress model learned from the embedded stress lexicon.
-    let chars2: Vec<char> = word.chars().collect();
-    let maxlen = 5.min(chars2.len());
+    let maxlen = 5.min(chars.len());
     for len in (1..=maxlen).rev() {
-        let suf: String = chars2[chars2.len() - len..].iter().collect();
+        let suf: String = chars[chars.len() - len..].iter().collect();
         if let Some(counts) = dict.suffix_stress.get(&suf) {
             let total: u32 = counts.iter().sum();
             if total >= 2 {
@@ -2174,6 +2175,9 @@ fn stress_of_word_ctx(
                 }
             }
         }
+    }
+    if word.ends_with("ой") || word.ends_with('о') {
+        return Some(vpos.len() - 1);
     }
     Some(0)
 }
@@ -2242,6 +2246,30 @@ fn consonant_raw(c: char, soft: bool) -> Option<char> {
         }
     };
     Some(if soft { pair.1 } else { pair.0 })
+}
+
+// Loanwords retaining a hard consonant before е. Keep this independent of
+// the stress dictionary so explicit stress marks retain the same consonants.
+fn hard_e_in_loanword(word: &str, consonant: char) -> bool {
+    let stem_consonants = [
+        ("синтез", "т"),
+        ("кафе", "ф"),
+        ("тест", "т"),
+        ("тембр", "т"),
+        ("теннис", "т"),
+        ("диспле", "л"),
+        ("интернет", "тн"),
+        ("интерфейс", "тф"),
+        ("менеджер", "мн"),
+        ("модел", "д"),
+        ("модем", "д"),
+    ];
+    stem_consonants
+        .iter()
+        .any(|(stem, consonants)| word.starts_with(stem) && consonants.contains(consonant))
+        || (consonant == 'т'
+            && ((word.starts_with("темп") && !word.starts_with("темпер"))
+                || (word.starts_with("термин") && !word.starts_with("терминал"))))
 }
 
 fn raw_devoice(c: char) -> Option<char> {
@@ -2360,6 +2388,38 @@ pub fn apply_voicing_chars(cs: &mut [char]) {
     }
 }
 
+pub(crate) fn apply_word_voicing(cs: &mut [char], ends: &[bool], english: bool) {
+    if english {
+        // A Latin word is pronounced as a self-contained accented word;
+        // its final obstruents and clusters have the same voiced/unvoiced
+        // alternations as the Russian phone inventory.
+        let mut start = 0;
+        for i in 0..cs.len() {
+            if ends[i] || i + 1 == cs.len() {
+                apply_voicing_chars(&mut cs[start..=i]);
+                start = i + 1;
+            }
+        }
+        return;
+    }
+
+    apply_voicing_chars(cs);
+    let mut start = 0;
+    for i in 0..cs.len().saturating_sub(1) {
+        if !ends[i] {
+            continue;
+        }
+        let next = cs[i + 1];
+        // A one-phone preposition is joined to the following word.
+        if i > start && (!is_obstruent_raw(next) || matches!(next, 'v' | 'V')) {
+            if let Some(devoiced) = raw_devoice(cs[i]) {
+                cs[i] = devoiced;
+            }
+        }
+        start = i + 1;
+    }
+}
+
 /// String-slice wrapper used by external callers/tests.
 pub fn apply_voicing_raw(phones: &mut Vec<String>) {
     let mut cs: Vec<char> = phones.iter().filter_map(|s| s.chars().next()).collect();
@@ -2379,10 +2439,8 @@ fn word_to_phones_ctx(
     next: Option<&str>,
 ) -> Vec<(String, bool)> {
     fn raw_sequence(s: &str) -> Vec<(String, bool)> {
-        let n = s.chars().count();
         s.chars()
-            .enumerate()
-            .map(|(i, c)| (c.to_string(), i + 1 == n))
+            .map(|c| (c.to_string(), crate::selector::is_stressed_vowel_raw(c)))
             .collect()
     }
     let mut vowel_count = 0usize;
@@ -2417,11 +2475,16 @@ fn word_to_phones_ctx(
     }
     if let Some(e) = dict.words.get(&lw) {
         if let Some(ph) = e.phones.as_ref().filter(|_| marked_stress.is_none()) {
-            let n = ph.len();
             return ph
                 .iter()
-                .enumerate()
-                .map(|(i, p)| (p.clone(), i + 1 == n))
+                .map(|p| {
+                    (
+                        p.clone(),
+                        p.chars()
+                            .next()
+                            .is_some_and(crate::selector::is_stressed_vowel_raw),
+                    )
+                })
                 .collect();
         }
     }
@@ -2433,20 +2496,23 @@ fn word_to_phones_ctx(
         "чтобы" => Some("StobI"),
         "чтоб" => Some("Stop"),
         "конечно" => Some("k^NeSn@"),
-        "сегодня" => Some("C$vodN$"),
-        "пожалуйста" => Some("p^ZalJst@"),
+        "сегодня" => Some("C$vodN@"),
+        "пожалуйста" => Some("p^Zalust@"),
         "россии" => Some("r^Ci"),
-        "и" if marked_stress.is_none() => Some("$"),
+        "и" if marked_stress.is_none() => {
+            if prev
+                .and_then(|s| s.chars().last())
+                .is_some_and(|c| is_consonant_char(c) && !is_always_soft(c))
+            {
+                Some("y")
+            } else {
+                Some("i")
+            }
+        }
         _ => None,
     };
     if let Some(s) = fixed_opt {
-        let chars: Vec<char> = s.chars().collect();
-        let n = chars.len();
-        return chars
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| (c.to_string(), i + 1 == n))
-            .collect();
+        return raw_sequence(s);
     }
     let homograph = marked_stress.or_else(|| resolve_homograph_stress(&lw, prev, next, dict));
     let stress = stress_of_word_ctx(&lw, dict, homograph).unwrap_or(0);
@@ -2502,7 +2568,8 @@ fn word_to_phones_ctx(
             soft[i] = false;
             continue;
         }
-        if i + 1 < n && is_palatalizing(chars[i + 1]) {
+        let hard_e = chars.get(i + 1) == Some(&'е') && hard_e_in_loanword(&lw, c);
+        if i + 1 < n && is_palatalizing(chars[i + 1]) && !hard_e {
             soft[i] = true;
         }
     }
@@ -2518,6 +2585,7 @@ fn word_to_phones_ctx(
         }
     }
     let mut out: Vec<char> = Vec::new();
+    let mut stressed_positions = Vec::new();
     let mut prev_phoneme_soft = false;
     let mut i = 0usize;
     let mut vord: i32 = -1;
@@ -2537,25 +2605,13 @@ fn word_to_phones_ctx(
                     None => true,
                     Some(p) => is_vowel_char(p) || p == 'ь' || p == 'ъ' || !is_consonant_char(p),
                 };
-            let after_soft = if iotated {
-                true
-            } else if i == 0 && c == 'и' {
-                true
-            } else {
-                prev_phoneme_soft
-            };
+            let after_soft = iotated
+                || (c == 'и' && (i == 0 || prev_char.is_some_and(is_vowel_char)))
+                || prev_phoneme_soft;
             let after_hard_sib = matches!(prev_char, Some('ж') | Some('ш') | Some('ц'));
             let after_ts = matches!(prev_char, Some('ц'));
             let first_pretonic = vord + 1 == stress as i32;
-            let mut drop_j = false;
-            if iotated && !stressed && c == 'я' {
-                if let Some(p) = prev_char {
-                    if is_vowel_char(p) {
-                        drop_j = true;
-                    }
-                }
-            }
-            if iotated && !drop_j {
+            if iotated {
                 out.push('j');
             }
             let raw: char = match c {
@@ -2571,11 +2627,7 @@ fn word_to_phones_ctx(
                     } else if first_pretonic {
                         '^'
                     } else if after_hard_sib {
-                        if after_ts {
-                            '@'
-                        } else {
-                            'I'
-                        }
+                        '@'
                     } else {
                         '@'
                     }
@@ -2592,11 +2644,7 @@ fn word_to_phones_ctx(
                     } else if first_pretonic {
                         '^'
                     } else if after_hard_sib {
-                        if after_ts {
-                            '@'
-                        } else {
-                            'I'
-                        }
+                        '@'
                     } else {
                         '@'
                     }
@@ -2614,39 +2662,31 @@ fn word_to_phones_ctx(
                         'J'
                     }
                 }
-                'ы' => {
-                    if stressed {
-                        'y'
-                    } else {
-                        'I'
-                    }
-                }
+                'ы' => 'y',
                 'и' => {
                     if !after_soft {
-                        if stressed {
-                            'y'
-                        } else {
-                            'I'
-                        }
-                    } else if stressed {
-                        'i'
+                        'y'
                     } else {
-                        '$'
+                        'i'
                     }
                 }
                 'э' => {
-                    if stressed {
+                    if stressed || i == 0 {
                         'E'
                     } else {
                         'I'
                     }
                 }
                 'е' => {
-                    if iotated {
+                    if prev_char.is_some_and(|c| hard_e_in_loanword(&lw, c)) {
+                        'E'
+                    } else if iotated {
                         if stressed {
                             'e'
-                        } else {
+                        } else if first_pretonic {
                             '$'
+                        } else {
+                            'I'
                         }
                     } else if after_hard_sib {
                         if stressed {
@@ -2657,8 +2697,10 @@ fn word_to_phones_ctx(
                     } else if after_soft {
                         if stressed {
                             'e'
-                        } else {
+                        } else if first_pretonic {
                             '$'
+                        } else {
+                            'I'
                         }
                     } else if stressed {
                         'E'
@@ -2692,10 +2734,10 @@ fn word_to_phones_ctx(
                     if after_soft {
                         if stressed {
                             'A'
-                        } else if drop_j && lw.ends_with("яя") {
-                            '@'
-                        } else {
+                        } else if first_pretonic {
                             '$'
+                        } else {
+                            '@'
                         }
                     } else if stressed {
                         'a'
@@ -2714,6 +2756,9 @@ fn word_to_phones_ctx(
                 _ => '\0',
             };
             if raw != '\0' {
+                if stressed {
+                    stressed_positions.push(out.len());
+                }
                 out.push(raw);
             }
             prev_phoneme_soft = after_soft;
@@ -2759,7 +2804,12 @@ fn word_to_phones_ctx(
             i += 4;
             continue;
         }
-        if i + 1 < n && chars[i + 1] == c && c != 'ь' && c != 'ъ' {
+        if i + 1 < n
+            && chars[i + 1] == c
+            && c != 'ь'
+            && c != 'ъ'
+            && !matches!(c, 'в' | 'д' | 'м' | 'л' | 'с' | 'т')
+        {
             let soft_i = soft[i] || soft[i + 1];
             if let Some(raw) = consonant_raw(c, soft_i) {
                 out.push(raw);
@@ -2787,10 +2837,9 @@ fn word_to_phones_ctx(
         }
         i += 1;
     }
-    let len = out.len();
     out.into_iter()
         .enumerate()
-        .map(|(k, ch)| (ch.to_string(), k + 1 == len))
+        .map(|(k, ch)| (ch.to_string(), stressed_positions.contains(&k)))
         .collect()
 }
 
@@ -3103,11 +3152,34 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
 }
 
 pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment> {
-    let mut visible = text
-        .chars()
-        .filter(|&c| !matches!(c, '\u{fe0e}' | '\u{fe0f}'));
+    let symbol = crate::characters::isolated_symbol(text);
+    if let Some(phones) = symbol.and_then(crate::characters::letter_phones) {
+        let items = phones
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                TargetItem::Phone(TargetPhone {
+                    sym: c.to_string(),
+                    words_after: i + 1 == phones.len(),
+                })
+            })
+            .collect();
+        return vec![PlannedSegment {
+            features: phones
+                .chars()
+                .map(|c| PhoneFeatures {
+                    stressed: crate::selector::is_stressed_vowel_raw(c),
+                    ..PhoneFeatures::default()
+                })
+                .collect(),
+            segment: Segment {
+                items,
+                ..Segment::default()
+            },
+        }];
+    }
     let spoken;
-    let text = if let (Some(c), None) = (visible.next(), visible.next()) {
+    let text = if let Some(c) = symbol {
         spoken = crate::characters::character_name(c);
         spoken.as_str()
     } else {
@@ -3126,7 +3198,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
         exclaim: bool,
     ) -> PlannedSegment {
         let mut items: Vec<TargetItem> = Vec::new();
-        let mut english = Vec::new();
+        let mut features = Vec::new();
         let english_only = tokens
             .iter()
             .filter(|t| {
@@ -3326,7 +3398,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
             for (word_idx, w) in expanded.into_iter().enumerate() {
                 if field_boundaries.contains(&word_idx) {
                     items.push(TargetItem::PauseMs(140));
-                    english.push(false);
+                    features.push(PhoneFeatures::default());
                 }
                 let english_key = w.to_ascii_lowercase();
                 let spell_abbreviation = w.len() > 1
@@ -3343,7 +3415,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     for (letter_index, letter) in w.chars().enumerate() {
                         if letter_index > 0 && prev_surface.as_deref() != Some("точка") {
                             items.push(TargetItem::PauseMs(140));
-                            english.push(false);
+                            features.push(PhoneFeatures::default());
                         }
                         let name = crate::english::letter_name(letter);
                         let count = name.chars().count();
@@ -3352,12 +3424,15 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                                 sym: sym.to_string(),
                                 words_after: i + 1 == count,
                             }));
-                            english.push(true);
+                            features.push(PhoneFeatures {
+                                english: true,
+                                stressed: crate::selector::is_stressed_vowel_raw(sym),
+                            });
                         }
                     }
                     if next_surface.as_deref() == Some("плюс") {
                         items.push(TargetItem::PauseMs(140));
-                        english.push(false);
+                        features.push(PhoneFeatures::default());
                     }
                     continue;
                 }
@@ -3377,18 +3452,21 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 let ph = word_to_phones_ctx(&w, dict, prev, next_surface.as_deref());
                 let latin = w.bytes().any(|b| b.is_ascii_alphabetic());
                 let n = ph.len();
-                for (pi, (sym, wb)) in ph.into_iter().enumerate() {
+                for (pi, (sym, stressed)) in ph.into_iter().enumerate() {
                     let last = pi + 1 == n;
                     items.push(TargetItem::Phone(TargetPhone {
                         sym,
-                        words_after: wb && last,
+                        words_after: last,
                     }));
-                    english.push(latin);
+                    features.push(PhoneFeatures {
+                        english: latin,
+                        stressed,
+                    });
                 }
             }
             if pause > 0 {
                 items.push(TargetItem::PauseMs(pause));
-                english.push(false);
+                features.push(PhoneFeatures::default());
             }
         }
         tokens.clear();
@@ -3399,7 +3477,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 question,
                 exclaim,
             },
-            english,
+            features,
         }
     }
 

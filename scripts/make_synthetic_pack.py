@@ -17,71 +17,34 @@ import sys
 ALPHABET = "JYIHaAyiuU^$@oOeEPpBbTtDdKkGgFfVvXxCcswzWSqQZhNnRrMmLlj?#"
 assert len(ALPHABET) == 57
 
-PAY = 0x90
-N_A = 0x9A7B
-A_OFF = PAY
-B_OFF = PAY + 0x269EC
-C_OFF = PAY + 0x4D3D8
-N_C = 0xA7D89
-N_D = 0x9A85
-D_OFF = PAY + 0x2EC9FC
-E_OFF = PAY + 0x313410
-F_OFF = PAY + 0x339E24
-N_F = 0xAE8CE
-NREC_OFF = PAY + 0x5F415C
-REC10_OFF = PAY + 0x5F4160
 SR = 22050
 DUR_TICKS = 1200  # 120 ms
 
 
 def code(b: int) -> int:
-    return b - 0x23 if 0x23 <= b <= 0x7B else 88
+    return b - ord('#') if ord('#') <= b < ord('#') + 89 else 88
 
 
 def wildcard_key(b: int) -> int:
     # key = 89*(89*code(left)+code(cur))+code(right), left/right wildcard (88)
-    return 89 * code(b) + 0xAA330
-
-
-def fill_table(n: int, n_candidates: int, keys: list[int]) -> tuple[list[int], list[int]]:
-    keys_out = [0xFFFFFFFF] * n
-    offs_out = [len(keys)] * n
-    for i, k in enumerate(keys):
-        keys_out[i] = k
-        offs_out[i] = i
-    if len(keys) < n:
-        offs_out[len(keys)] = len(keys)
-    return keys_out, offs_out
+    return 89 * (89 * 88 + code(b)) + 88
 
 
 def build_unitdb() -> bytes:
     phone_keys = sorted({wildcard_key(ord(ch)) for ch in ALPHABET})
     assert len(phone_keys) == len(ALPHABET)
-    keys_a, offs_a = fill_table(N_A, N_C, phone_keys)
-    keys_d, offs_d = fill_table(N_D, N_F, phone_keys)
-
-    nrec = 1
-    rec10_off = REC10_OFF
-    rec20_off = rec10_off + ((nrec * 10 + 3) & ~3)
-    size = rec20_off + nrec * 20
-    buf = bytearray(size)
-
-    def put_u32s(off: int, vals: list[int]) -> None:
-        buf[off:off + 4 * len(vals)] = struct.pack("<%dI" % len(vals), *vals)
-
-    put_u32s(NREC_OFF, [nrec])
-    put_u32s(A_OFF, keys_a)
-    put_u32s(B_OFF, offs_a)
-    put_u32s(C_OFF, [0] * len(phone_keys) + [0] * (N_C - len(phone_keys)))
-    put_u32s(D_OFF, keys_d)
-    put_u32s(E_OFF, offs_d)
-    put_u32s(F_OFF, [0] * len(phone_keys) + [0] * (N_F - len(phone_keys)))
-    # rec10: ten feature bytes per record (left as zeros).
-    # rec20: start/dur/flag dword + padding.
-    start = 0
-    buf[rec20_off:rec20_off + 4] = struct.pack("<I", start)
-    buf[rec20_off + 4] = (DUR_TICKS >> 4) & 0xFF
-    buf[rec20_off + 5] = ((DUR_TICKS & 0xF) << 4) & 0xFF
+    count = len(phone_keys)
+    buf = bytearray(b"ZARYAUB1")
+    buf.extend(struct.pack("<5I", count, count, count, count, 1))
+    for _ in range(2):
+        buf.extend(struct.pack(f"<{count}I", *phone_keys))
+        buf.extend(struct.pack(f"<{count}I", *range(count)))
+        buf.extend(bytes(4 * count))
+    buf.extend(bytes(12))  # Ten feature bytes, aligned to four bytes.
+    record = bytearray(20)
+    record[4] = DUR_TICKS >> 4
+    record[5] = (DUR_TICKS & 15) << 4
+    buf.extend(record)
     return bytes(buf)
 
 

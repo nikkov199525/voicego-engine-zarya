@@ -108,7 +108,7 @@ For each phrase: selection/joining -> formant warp (pre-PSOLA) -> TD-PSOLA
 F0/duration (including pitch_semitones) -> breath noise mix -> EQ biquads ->
 tone/volume/soft limiter -> PCM chunks. The chain is deterministic, preserves
 callbacks/cancellation/streaming chunk invariance and keeps output peaks
-below full scale (`<= 0.99`, no hard clips). Neutral bypasses every style
+below full scale (absolute peak at most 24000 in S16). Neutral bypasses every style
 stage. Pack-defined presets are validated when the engine opens the pack
 (`presets.toml`; malformed/out-of-range values fail `zarya_tts_engine_new` with
 `ZARYA_TTS_ERR_SYNTH` and an error naming the file/line).
