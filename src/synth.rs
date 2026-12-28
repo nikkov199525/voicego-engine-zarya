@@ -143,6 +143,7 @@ pub struct VoicePack {
     samples_offset: u64,
     samples_len: u64,
     output_gain: f32,
+    character_gain: f32,
 }
 
 impl VoicePack {
@@ -160,6 +161,7 @@ impl VoicePack {
         let mut sample_rate = SAMPLE_RATE;
         let mut version = "0.1.0".to_string();
         let mut output_gain = None;
+        let mut character_gain = None;
         for line in meta_text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -182,6 +184,17 @@ impl VoicePack {
                 }
                 "sample_format" if !v.eq_ignore_ascii_case("s16le") => {
                     return Err(SynthError::Invalid("voice pack PCM must be S16LE".into()))
+                }
+                "character_gain" => {
+                    let gain = v
+                        .parse::<f32>()
+                        .map_err(|_| SynthError::Invalid("invalid character_gain".into()))?;
+                    if !gain.is_finite() || !(0.5..=2.0).contains(&gain) {
+                        return Err(SynthError::Invalid(
+                            "character_gain outside 0.5..2.0".into(),
+                        ));
+                    }
+                    character_gain = Some(gain);
                 }
                 "output_gain" => {
                     let gain = v
@@ -216,7 +229,8 @@ impl VoicePack {
             )));
         }
         let presets = PresetTable::load_pack(dir).map_err(SynthError::Synth)?;
-        let output_gain = output_gain.unwrap_or(if name == "sonya" { 1.7 } else { 1.0 });
+        let output_gain = output_gain.unwrap_or(if name == "sonya" { 1.904 } else { 1.0 });
+        let character_gain = character_gain.unwrap_or(if name == "sonya" { 1.16 } else { 1.0 });
         Ok(Self {
             dir: dir.to_path_buf(),
             name,
@@ -229,6 +243,7 @@ impl VoicePack {
             samples_offset,
             samples_len,
             output_gain,
+            character_gain,
         })
     }
 
@@ -522,22 +537,7 @@ impl SynthEngine {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(SynthError::Cancelled);
         }
-        let mut params = params.normalized();
-        if let Some(c) = single_symbol(text) {
-            if c.is_ascii_alphanumeric() || matches!(c.to_lowercase().next(), Some('а'..='я' | 'ё'))
-            {
-                // The isolated vowel ы is sustained longer than other letter
-                // names; keep that distinction at every user speech rate.
-                let articulation = if matches!(c, 'ы' | 'Ы') { 0.60 } else { 0.88 };
-                params.rate = (params.rate * articulation).max(0.4);
-                params.pitch *= 0.94;
-            } else {
-                params.pitch *= 0.94;
-                if crate::characters::character_name(c).contains(' ') {
-                    params.rate = (params.rate * 1.04).min(4.0);
-                }
-            }
-        }
+        let params = params.normalized();
         let style = self.resolve_style(&params)?;
         let owned = self.load_optional_dict(&params)?;
         let dict: &Dictionary = owned.as_ref().unwrap_or(&self.dict);
@@ -860,7 +860,13 @@ impl SynthEngine {
             sc.group_shape.clear();
             sc.group_shape.extend_from_slice(&sc.group);
         } else {
-            let pitch_mul = params.pitch * style.pitch_multiplier();
+            let pitch_mul = params.pitch
+                * style.pitch_multiplier()
+                * if ph.character_contour.is_some() {
+                    0.94
+                } else {
+                    1.0
+                };
             psola::apply_pitch_contour_abs_into(
                 &sc.group,
                 sr,
@@ -890,9 +896,31 @@ impl SynthEngine {
             style::mix_breath(&mut sc.group_shape, sr, style.breath_db, phrase_seed(ph));
         }
         style::apply_eq(&mut sc.group_shape, sr, style);
+        let character_gain = if let Some(kind) = ph.character_contour {
+            // Compensate for recording-level differences before user volume.
+            let rms = (sc
+                .group_shape
+                .iter()
+                .map(|&s| (s as f64).powi(2))
+                .sum::<f64>()
+                / sc.group_shape.len().max(1) as f64)
+                .sqrt() as f32;
+            let target = match kind {
+                CharacterContour::OpenLetter => 9000.0,
+                CharacterContour::Digit => 7800.0,
+                CharacterContour::Other => 7600.0,
+            };
+            let nominal = self.pack.output_gain * self.pack.character_gain;
+            let correction = (target / (rms * nominal).max(1.0))
+                .powf(0.8)
+                .clamp(0.65, 2.0);
+            self.pack.character_gain * correction
+        } else {
+            1.0
+        };
         style::apply_output(
             &mut sc.group_shape,
-            params.volume * self.pack.output_gain,
+            params.volume * self.pack.output_gain * character_gain,
             params.tone,
         );
         psola::smooth_impulses(&mut sc.group_shape);
@@ -990,6 +1018,7 @@ struct Phrase {
     starts_word: bool,
     english_count: usize,
     character_contour: Option<CharacterContour>,
+    articulation: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1004,7 +1033,7 @@ impl Phrase {
         let english_fraction = self.english_count as f32 / self.chars.len().max(1) as f32;
         // The accented English inventory uses shorter approximated phone
         // sequences. Give them a modest additional articulation time.
-        (user_rate / (1.0 + 0.12 * english_fraction)).max(0.4)
+        (user_rate * self.articulation / (1.0 + 0.12 * english_fraction)).clamp(0.4, 4.0)
     }
 }
 
@@ -1166,7 +1195,9 @@ fn pitch_target(
             CharacterContour::OpenLetter => {
                 contour([0.89, 0.92, 0.94, 0.97, 1.02, 1.09, 1.20, 1.27], pos)
             }
-            CharacterContour::Digit => contour([0.99, 1.03, 1.03, 1.0, 0.99, 1.0, 0.98, 0.95], pos),
+            CharacterContour::Digit => {
+                contour([1.10, 1.08, 1.04, 1.02, 1.01, 0.98, 0.96, 0.92], pos)
+            }
             CharacterContour::Other => {
                 contour([1.13, 1.12, 1.06, 1.02, 0.98, 0.92, 0.85, 0.80], pos)
             }
@@ -1184,7 +1215,11 @@ fn pitch_target(
             })
             .unwrap_or(0.8)
             .clamp(0.50, 0.82);
-        let width = 0.10;
+        // A short question often has only one stressed vowel. Leave room
+        // for its falling tail rather than stretching the rise over the coda.
+        let short = ph.chars.len() <= 10;
+        let accent = if short { accent.min(0.58) } else { accent };
+        let width = if short { 0.09 } else { 0.10 };
         let emphasis = (-0.5 * ((pos - accent) / width).powi(2)).exp();
         let wh_word = matches!(
             ph.chars.as_slice(),
@@ -1192,6 +1227,11 @@ fn pitch_target(
         );
         if wh_word {
             contour([1.13, 1.08, 1.02, 0.98, 0.90, 0.85, 0.82, 0.78], pos)
+        } else if ph.english_count == ph.chars.len() {
+            // English questions carry a later accent and sustain the final rise.
+            contour([0.96, 1.01, 1.04, 1.00, 0.99, 1.04, 1.12, 1.18], pos) + 0.36 * emphasis
+        } else if short {
+            contour([1.00, 1.03, 1.04, 1.05, 1.00, 0.91, 0.81, 0.74], pos) + 0.48 * emphasis
         } else {
             contour([0.98, 1.02, 1.02, 1.02, 1.02, 1.03, 1.0, 0.86], pos) + 0.44 * emphasis
         }
@@ -1199,6 +1239,8 @@ fn pitch_target(
         contour([1.10, 1.02, 0.97, 0.99, 0.96, 0.98, 0.83, 0.76], pos)
     } else if !ph.is_seg_end {
         contour([1.06, 1.10, 1.00, 1.03, 1.02, 1.00, 1.02, 0.83], pos)
+    } else if ph.english_count == ph.chars.len() {
+        contour([1.01, 1.05, 1.03, 1.00, 1.02, 1.10, 0.96, 0.77], pos)
     } else {
         contour([1.04, 1.07, 1.02, 1.03, 1.05, 0.98, 0.84, 0.76], pos)
     };
@@ -1223,20 +1265,37 @@ fn single_symbol(text: &str) -> Option<char> {
 }
 
 fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
-    let character_contour = single_symbol(text).map(|c| {
-        let name = crate::characters::character_name(c);
-        if matches!(c.to_lowercase().next(), Some('а'..='я' | 'ё'))
-            && !matches!(c, 'ы' | 'Ы')
-            && !name.contains(' ')
-            && name.ends_with(['а', 'э', 'е', 'и', 'о', 'у', 'ы', 'ю', 'я', 'ё'])
-        {
-            CharacterContour::OpenLetter
-        } else if c.is_ascii_digit() {
-            CharacterContour::Digit
-        } else {
-            CharacterContour::Other
-        }
+    let symbol = single_symbol(text).and_then(|c| c.to_lowercase().next());
+    let character_contour = symbol.map(|c| match c {
+        '0'..='9' => CharacterContour::Digit,
+        'a'..='v'
+        | 'x'
+        | 'y'
+        | 'а'..='и'
+        | 'к'
+        | 'м'..='с'
+        | 'у'..='ц'
+        | 'ш'
+        | 'щ'
+        | 'э'
+        | 'ю'
+        | 'ё' => CharacterContour::OpenLetter,
+        _ => CharacterContour::Other,
     });
+    // Isolated letter names differ in how long the final vowel is held.
+    let articulation = match symbol {
+        Some('ы') => 0.60,
+        Some('ю' | 'u') => 0.68,
+        Some('ж' | 'щ' | 'v' | 'r' | 'y' | '0') => 0.79,
+        Some('ч') => 1.12,
+        Some('а' | 'о' | 'у' | 'э' | 'к' | 'т' | '5') => 1.0,
+        Some('p' | 'q' | '3' | '4' | '6' | '9') => 0.96,
+        Some('£') => 0.8,
+        Some('!' | '%' | '&' | '=' | '\\' | ',' | '\'' | '/' | '<' | '>' | '|') => 0.94,
+        Some('(' | ')' | '[' | ']' | '{' | '}' | '@' | '?' | '#') => 1.09,
+        Some(c) if c.is_ascii_alphanumeric() || matches!(c, 'а'..='я' | 'ё') => 0.88,
+        _ => 1.0,
+    };
     let segs = g2p::plan_segments(text, dict);
     let mut phrases: Vec<Phrase> = Vec::new();
     for plan in &segs {
@@ -1319,6 +1378,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                     starts_word: start == 0 || ends[start - 1],
                     english_count: english[start..end].iter().filter(|&&e| e).count(),
                     character_contour,
+                    articulation,
                 });
                 start = end;
             }
