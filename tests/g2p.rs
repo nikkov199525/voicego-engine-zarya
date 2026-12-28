@@ -48,22 +48,22 @@ fn raw_one(text: &str) -> String {
 #[test]
 fn raw_phones_known_words() {
     let cases = [
-        ("Привет", "#pRiVet#"),
+        ("Привет", "#pR$Vet#"),
         ("мама", "#mam@#"),
         ("тихо", "#Tix@#"),
         ("столица", "#st^Lic@#"),
         ("двадцать", "#dvac@T#"),
-        ("находится", "#n^xoDic@#"),
-        ("пожалуйста", "#p^Zalust@#"),
+        ("находится", "#n^xoD$c@#"),
+        ("пожалуйста", "#p^ZalJst@#"),
         ("России", "#r^Ci#"),
-        ("сегодня", "#C$vodN@#"),
-        ("каша", "#kaS@#"),
-        ("улица", "#uLic@#"),
+        ("сегодня", "#C$vodN$#"),
+        ("каша", "#kaSI#"),
+        ("улица", "#uL$c@#"),
         ("язык", "#j$zyk#"),
         ("твоя", "#tv^jA#"),
-        ("синяя", "#CiN@j@#"),
+        ("синяя", "#CiN$@#"),
         ("что", "#Sto#"),
-        ("поезд", "#pojIst#"),
+        ("поезд", "#po$st#"),
         ("чисто", "#Qist@#"),
     ];
     for (text, want) in cases {
@@ -92,7 +92,7 @@ fn navigation_words_match_explicit_stress() {
     ] {
         assert_eq!(raw_one(word), raw_one(marked), "{word}");
     }
-    assert!(raw_one("изменён").starts_with("#i"));
+    assert!(raw_one("изменён").starts_with("#$"));
     assert!(raw_one("на улице").starts_with("#n^"));
     assert!(raw_one("по дороге").starts_with("#p^"));
     assert_eq!(raw_one("на"), "#na#");
@@ -111,8 +111,8 @@ fn sibilant_and_ts_reduction() {
     assert_eq!(raw_one("жара"), "#Z^ra#");
     assert_eq!(raw_one("шары"), "#S^ry#");
     assert_eq!(raw_one("жена"), "#ZIna#");
-    assert_eq!(raw_one("шоколад"), "#S@k^lat#");
-    assert_eq!(raw_one("цапля"), "#capL@#");
+    assert_eq!(raw_one("шоколад"), "#SIk^lat#");
+    assert_eq!(raw_one("цапля"), "#capL$#");
     assert_eq!(raw_one("учиться"), "#JQic@#");
 }
 
@@ -120,7 +120,7 @@ fn sibilant_and_ts_reduction() {
 fn pause_and_punctuation_segments() {
     assert_eq!(
         raw_lines("Привет, как дела?"),
-        vec!["#pRiVet#|#kagD$la# ?".to_string()]
+        vec!["#pR$Vet#|#kagD$la# ?".to_string()]
     );
     assert_eq!(
         raw_lines("Москва — столица России."),
@@ -153,16 +153,61 @@ fn voicing_assimilation_raw() {
 
 #[test]
 fn english_and_mixed_text_preserve_words() {
-    assert_eq!(raw_one("Hello"), "#xElou#");
+    assert_eq!(raw_one("Hello"), "#xIloJ#");
     assert_eq!(raw_one("read"), "#Rit#");
     assert!(raw_one("Yesterday I read").ends_with("REt#"));
     let mixed = raw_one("Откройте Settings и выберите Sound");
-    assert!(mixed.contains("sETins"));
-    assert!(mixed.ends_with("saunt#"));
+    assert!(mixed.contains("sET$ns"));
+    assert!(mixed.ends_with("saJnt#"));
     assert!(raw_one("Ctrl+S").contains("Es"));
     assert!(raw_one("README.md").contains("toQk"));
     assert!(raw_one("Keyboard firmware").len() > 10);
     assert!(raw_one("HTTP").len() > 6);
+}
+
+#[test]
+fn reductions_and_clusters_in_navigation_words() {
+    for (word, expected) in [
+        ("ссылка", "#sylk@#"),
+        ("отчёт", "#^QOt#"),
+        ("сообщение", "#s^pWeN$#"),
+        ("сообщений", "#s^pWeN$j#"),
+        ("поддержка", "#p^DerSk@#"),
+        ("уровень", "#ur@V$N#"),
+        ("семья", "#C$MjA#"),
+        ("экран", "#Ikran#"),
+        ("словарь", "#sl^vaR#"),
+        ("курсор", "#kJrsor#"),
+        ("маяк", "#m^jAk#"),
+        ("мягкий", "#MAXK$j#"),
+        ("метро", "#M$tro#"),
+        ("пятьдесят", "#P$D$CAt#"),
+    ] {
+        assert_eq!(raw_one(word), expected, "{word}");
+    }
+}
+
+#[test]
+fn english_stems_keep_their_vowels_and_pronounced_endings() {
+    for (word, expected) in [
+        ("arrives", "#Irajfs#"),
+        ("boxes", "#bokC$s#"),
+        ("presses", "#prEC$s#"),
+        ("closes", "#kloJw$s#"),
+        ("jumped", "#dZampt#"),
+        ("scanning", "#skEN$nk#"),
+        ("sending", "#sEnD$nk#"),
+        ("arriving", "#IrajV$nk#"),
+        ("added", "#ED$t#"),
+        ("watched", "#voQt#"),
+        ("watches", "#voQ$s#"),
+        ("tried", "#trajt#"),
+    ] {
+        assert_eq!(raw_one(word), expected, "{word}");
+    }
+    assert!(zarya_tts::selector::is_vowel_raw('H'));
+    assert_eq!(raw_one("phone"), "#foJn#");
+    assert_eq!(raw_one("window"), "#VindHJ#");
 }
 
 #[test]
@@ -190,8 +235,14 @@ fn character_names_and_spell_mode() {
     assert_eq!(raw_one("-"), raw_one("тире́"));
     assert_eq!(raw_one("/"), raw_one("слэш"));
     assert_eq!(raw_one("&"), raw_one("энд"));
-    assert_eq!(raw_one("л"), "#?EL#");
-    assert_eq!(raw_one("и"), "#?i#");
+    assert_eq!(raw_one("л"), "#EL#");
+    assert_eq!(raw_one("и"), "#i#");
+    for symbol in "аиолмнрсуфэFHLMNSX".chars() {
+        assert!(!raw_one(&symbol.to_string()).contains('?'), "{symbol}");
+    }
+    assert_eq!(raw_one("O"), "#oJ#");
+    assert_eq!(raw_one("Q"), "#kjU#");
+    assert_eq!(raw_one("ь"), "#MAXK$jznak#");
     assert_eq!(raw_one("E"), "#i#");
     assert_eq!(raw_one("ч"), "#QA#");
     assert_eq!(raw_one("е\u{308}"), raw_one("ё"));
@@ -227,6 +278,25 @@ fn abbreviated_quantities_agree_with_their_numbers() {
     ] {
         assert_eq!(raw_lines(short), raw_lines(full), "{short}");
     }
+}
+
+#[test]
+fn common_phone_and_media_terms() {
+    for (word, explicit) in [
+        ("звонок", "звоно́к"),
+        ("звонки", "звонки́"),
+        ("всплывающее", "всплыва́ющее"),
+        ("профиль", "про́филь"),
+        ("словарный", "слова́рный"),
+        ("перезвоните", "перезвони́те"),
+    ] {
+        assert_eq!(raw_one(word), raw_one(explicit), "{word}");
+    }
+    assert_eq!(raw_one("видео"), "#ViD$H#");
+    assert_eq!(raw_one("радио"), "#raD$H#");
+    assert_eq!(raw_one("питание"), "#P$taN$#");
+    assert_eq!(raw_one("поёт"), "#p^jOt#");
+    assert_eq!(raw_one("её"), "#j$jO#");
 }
 
 #[test]

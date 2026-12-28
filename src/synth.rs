@@ -816,8 +816,38 @@ impl SynthEngine {
                 {
                     tgt *= 0.84;
                 }
+                if ph.character_contour.is_none() {
+                    tgt = selector::speech_ticks(
+                        tgt,
+                        left as char,
+                        cur as char,
+                        right as char,
+                        ph.stress[pi],
+                    );
+                    // A reduced final vowel can stand for both vowels of
+                    // -ние or -ния. Leave time for the preceding nasal.
+                    if cur == b'N' && right == b'$' && ph.ends.get(pi + 1) == Some(&true) {
+                        tgt = tgt.max(950.0);
+                    }
+                    if cur == b'$' && left == b'N' && word_end {
+                        tgt = tgt.max(950.0);
+                    }
+                    if pi == 0 && ph.long_onset {
+                        tgt = tgt.max(1900.0);
+                    }
+                }
                 if !selector::is_vowel_raw(cur as char) && (cur == left || cur == right) {
                     tgt *= 0.68;
+                }
+                if right == b'#'
+                    && !ph.stress[pi]
+                    && pi > 0
+                    && !ph.stress[pi - 1]
+                    && selector::is_vowel_raw(left as char)
+                    && selector::is_vowel_raw(cur as char)
+                {
+                    // Adjacent post-tonic vowels share the final syllable's time.
+                    tgt = tgt.min(550.0);
                 }
                 sc.sel.preferred_start = previous_end;
                 let held_sound = letter
@@ -876,13 +906,22 @@ impl SynthEngine {
                     self.pack
                         .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
                     let start = u.rec_start(choice.cid_l);
-                    // A long stop closure may contain the tail of a previous
-                    // sound. Keep the release and move excess time into the vowel.
-                    if letter && pi == 0 && matches!(cur, b'P' | b'p' | b'K' | b'k' | b'T' | b't') {
+                    // Some initial stops have only one available left half.
+                    // Trim excess quiet closure but keep the release intact.
+                    if pi == 0
+                        && left == b'#'
+                        && (letter || ph.character_contour.is_none())
+                        && matches!(cur, b'P' | b'p' | b'K' | b'k' | b'T' | b't')
+                    {
                         let excess = f64::from(choice.dur_l) + f64::from(choice.dur_r) - tgt;
-                        if excess > 300.0 {
+                        if excess > 150.0 {
+                            let release = sc
+                                .unit_pcm
+                                .iter()
+                                .position(|x| x.unsigned_abs() > 900)
+                                .unwrap_or(sc.unit_pcm.len());
                             trimmed_closure = ((excess * sr as f64 / 10000.0) as usize)
-                                .min(sc.unit_pcm.len().saturating_sub(sr as usize / 200));
+                                .min(release.saturating_sub(sr as usize / 200));
                         }
                     }
                     let skip = if pi == 0 { trimmed_closure } else { 0 };
@@ -890,7 +929,7 @@ impl SynthEngine {
                         &mut phrase,
                         &sc.unit_pcm[skip..],
                         sr,
-                        previous_end == Some(start),
+                        skip == 0 && previous_end == Some(start),
                         &mut sc.join,
                     );
                     self.pack
@@ -973,10 +1012,17 @@ impl SynthEngine {
             );
         }
         let mut rate = ph.rate(params.rate);
-        if trimmed_closure > 0 {
-            rate *= sc.group_shape.len() as f32 / (sc.group_shape.len() + trimmed_closure) as f32;
+        let extension = if ph.short_word.is_some() {
+            short_word_extension(&ph.chars, &spans, sr, ph.long_onset)
+        } else if letter {
+            trimmed_closure
+        } else {
+            0
+        };
+        if extension > 0 {
+            rate *= sc.group_shape.len() as f32 / (sc.group_shape.len() + extension) as f32;
         }
-        if ph.character_contour.is_some() && (rate - params.rate).abs() > 0.001 {
+        if ph.keep_padding() && (rate - params.rate).abs() > 0.001 {
             psola::scale_character(
                 &sc.group_shape,
                 sr,
@@ -1119,7 +1165,64 @@ struct Phrase {
     starts_word: bool,
     english_count: usize,
     character_contour: Option<CharacterContour>,
+    short_word: Option<WordContour>,
+    long_onset: bool,
     articulation: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WordContour {
+    Low,
+    FinalStress,
+    InitialStress,
+}
+
+impl WordContour {
+    fn for_word(phones: &[char], features: &[g2p::PhoneFeatures]) -> Option<Self> {
+        let mut vowels = phones
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| selector::is_vowel_raw(c));
+        let (_, &first) = vowels.next()?;
+        let second = vowels.next();
+        if vowels.next().is_some() {
+            return None;
+        }
+        Some(if second.is_none() && matches!(first, 'o' | 'u' | 'a') {
+            Self::Low
+        } else if second.is_some_and(|(i, _)| features[i].stressed) {
+            Self::FinalStress
+        } else {
+            Self::InitialStress
+        })
+    }
+}
+
+// In short utterances a clipped closure or a compressed consonant cluster
+// is conspicuous. Use the actual joined spans, so units that already have
+// enough time do not get stretched a second time.
+fn short_word_extension(phones: &[char], spans: &[PhoneSpan], sr: u32, long_onset: bool) -> usize {
+    let ms = |duration| sr as usize * duration / 1000;
+    let mut extra = 0;
+    for (i, &phone) in phones.iter().enumerate() {
+        let final_phone = i + 1 == phones.len();
+        let target = match phone {
+            's' | 'C' if i == 0 && long_onset => 200,
+            'p' | 't' | 'k' if final_phone => 190,
+            'r' | 'R' if final_phone => 100,
+            's' | 'S' | 'f' | 'x'
+                if i == 0 && phones.get(1).is_some_and(|&c| !selector::is_vowel_raw(c)) =>
+            {
+                130
+            }
+            'D' | 'B' if i == 0 => 130,
+            'v' | 'V' if i > 0 && !final_phone => 65,
+            _ if spans[i].stressed && matches!(phones.get(i + 1..), Some(['r' | 'R'])) => 120,
+            _ => continue,
+        };
+        extra += ms(target).saturating_sub(spans[i].end.saturating_sub(spans[i].start));
+    }
+    extra.min(ms(130))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1133,8 +1236,12 @@ enum CharacterContour {
 }
 
 impl Phrase {
+    fn keep_padding(&self) -> bool {
+        self.character_contour.is_some() || self.short_word.is_some()
+    }
+
     fn boundary_rate(&self, user_rate: f32) -> f32 {
-        if self.character_contour.is_some() {
+        if self.keep_padding() {
             user_rate
         } else {
             self.rate(user_rate)
@@ -1298,6 +1405,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn speech_stops_use_different_onset_and_final_times() {
+        for phone in ['p', 'k', 't'] {
+            let onset = selector::speech_ticks(700.0, '#', phone, 'a', false);
+            let middle = selector::speech_ticks(700.0, 'a', phone, 'a', false);
+            let end = selector::speech_ticks(1400.0, 'a', phone, '#', false);
+            assert!(onset < middle && middle < end);
+        }
+    }
+
+    #[test]
+    fn standalone_words_use_their_own_accent_and_timing() {
+        let dict = g2p::builtin_dictionary();
+        let word = |text| parse_phrases(text, &dict)[0].short_word;
+        assert!(matches!(word("Словарь."), Some(WordContour::FinalStress)));
+        assert!(matches!(word("Кнопка"), Some(WordContour::InitialStress)));
+        assert!(matches!(word("Звук"), Some(WordContour::Low)));
+        for text in [
+            "Открыть словарь",
+            "Словарь?",
+            "Словарь!",
+            "T",
+            "а",
+            "Open",
+            "Загрузка",
+        ] {
+            assert!(word(text).is_none(), "{text}");
+        }
+        let span = |end| PhoneSpan {
+            start: 0,
+            end,
+            stressed: false,
+        };
+        assert_eq!(
+            short_word_extension(&['k'], &[span(1400)], 10000, false),
+            500
+        );
+        assert_eq!(short_word_extension(&['k'], &[span(2000)], 10000, false), 0);
+        assert_eq!(
+            short_word_extension(&['s'], &[span(1200)], 10000, true),
+            800
+        );
+        assert!(parse_phrases("Ссылка", &dict)[0].long_onset);
+        assert!(!parse_phrases("Сын", &dict)[0].long_onset);
+    }
+
+    #[test]
     fn phrase_edges_use_the_half_next_to_speech() {
         let Some(pack) = std::env::var_os("ZARYA_TEST_PACK") else {
             return;
@@ -1368,6 +1521,25 @@ fn pitch_target(
                 contour([1.13, 1.12, 1.06, 1.02, 0.98, 0.92, 0.85, 0.80], pos)
             }
         }
+    } else if let Some(word) = ph.short_word {
+        // A short standalone word has no preceding phrase to carry its
+        // initial rise. Place the fall within the voiced interval.
+        let start = ph
+            .chars
+            .iter()
+            .position(|&c| selector::is_voiced_raw(c))
+            .map_or(speech_start, |i| spans[i].start as f64);
+        let end = speech_start + speech_len;
+        let t = ((sample - start) / (end - start).max(1.0)).clamp(0.0, 1.0) as f32;
+        match word {
+            WordContour::Low => contour([0.89, 0.86, 0.81, 0.77, 0.74, 0.73, 0.75, 0.77], t),
+            WordContour::FinalStress => {
+                contour([0.96, 0.96, 0.93, 0.88, 0.80, 0.73, 0.71, 0.74], t)
+            }
+            WordContour::InitialStress => {
+                contour([1.02, 1.05, 1.06, 1.00, 0.90, 0.79, 0.74, 0.76], t)
+            }
+        }
     } else if ph.question {
         // The Russian question accent is carried by a stressed vowel.
         // After the accent, the contour returns toward the base pitch.
@@ -1428,7 +1600,9 @@ fn pitch_target(
     };
     let mut bump = 0.0f32;
     if ph.character_contour.is_none() {
-        let weight = if ph.question {
+        let weight = if ph.short_word.is_some() {
+            0.027
+        } else if ph.question {
             0.045
         } else {
             0.085 * (4.0 * (1.0 - pos)).min(1.0)
@@ -1460,25 +1634,27 @@ fn character_profile(symbol: Option<char>) -> (Option<CharacterContour>, f32) {
         }
         _ => CharacterContour::Other,
     });
-    // Isolated letter names differ in how long the final vowel is held.
+    // Vowels spoken in isolation and consonant names have different hold
+    // times. Keep the surrounding pauses on the user's unmodified rate.
     let articulation = match symbol {
-        Some('ы') => 0.90,
-        Some('л') => 1.02,
-        Some('н' | 'n' | 'п') => 0.95,
-        Some('(' | ')' | '[' | ']' | '{' | '}') => 0.94,
-        Some('ю' | 'u') => 0.66,
-        Some('ж' | 'щ' | 'v' | 'r' | 'y' | '0') => 0.79,
+        Some('ю' | 'u') => 0.62,
+        Some('ж' | 'щ' | 'v' | 'r') => 0.74,
+        Some('d' | 'y' | '0') => 0.78,
+        Some(
+            'б' | 'в' | 'е' | 'з' | 'ш' | 'й' | 'м' | 'с' | 'ъ' | 'a' | 'b' | 'c' | 'g' | 'j' | 'm'
+            | 's' | 't' | 'w' | 'x' | '7' | '8' | '£' | '(' | '|',
+        ) => 0.82,
+        Some(
+            'н' | 'n' | 'q' | '3' | '4' | '6' | '9' | 'г' | 'д' | 'я' | 'ц' | 'l' | '1' | '2' | '!'
+            | '%' | '=' | '\\' | '/' | '<' | '>' | '?' | '#' | '-' | '*' | ')' | ']' | '{' | '}'
+            | '\'',
+        ) => 0.94,
+        Some('а' | 'о' | 'у' | 'э' | 'к' | 'л' | 'п' | 'e' | 'p') => 1.00,
+        Some('и') => 1.02,
+        Some('т' | '5') => 1.07,
         Some('ч') => 1.12,
-        Some('а' | 'к' | 'т' | 'e') => 1.0,
-        Some('о' | 'у' | 'э' | 'и') => 0.96,
-        Some('5') => 1.07,
-        Some('б' | 'в' | 'е' | 'з' | 'ш' | 'a' | 'b' | 'c' | 'd' | 'g' | 't' | '7' | '8') => {
-            0.82
-        }
-        Some('p' | 'q' | '3' | '4' | '6' | '9') => 0.96,
-        Some('£') => 0.8,
-        Some('!' | '%' | '&' | '=' | '\\' | ',' | '\'' | '/' | '<' | '>' | '|') => 0.94,
-        Some('@' | '?' | '#') => 1.09,
+        Some('&' | ',' | ':' | '[' | '_' | '`') => 0.88,
+        Some('@') => 1.09,
         Some(c) if c.is_ascii_alphanumeric() || matches!(c, 'а'..='я' | 'ё') => 0.88,
         _ => 1.0,
     };
@@ -1562,6 +1738,24 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                         && !ends[start..end - 1].contains(&true)
                 });
                 let (character_contour, articulation) = character_profile(symbol.or(letter));
+                let short_word = if character_contour.is_none()
+                    && segs.len() == 1
+                    && nf == 1
+                    && !seg.question
+                    && !seg.exclaim
+                    && chars.len() <= 10
+                    && ends.iter().filter(|&&b| b).count() == 1
+                    && !features.iter().any(|f| f.english)
+                    && text
+                        .trim()
+                        .trim_end_matches('.')
+                        .chars()
+                        .all(|c| matches!(c, 'А'..='я' | 'ё' | 'Ё' | '\u{301}'))
+                {
+                    WordContour::for_word(&chars, &features)
+                } else {
+                    None
+                };
                 phrases.push(Phrase {
                     chars: chars[start..end].to_vec(),
                     ends: ends[start..end].to_vec(),
@@ -1577,6 +1771,15 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                     starts_word: start == 0 || ends[start - 1],
                     english_count: features[start..end].iter().filter(|f| f.english).count(),
                     character_contour,
+                    short_word,
+                    long_onset: short_word.is_some()
+                        && text
+                            .trim_start()
+                            .chars()
+                            .take(2)
+                            .filter(|c| matches!(c, 'с' | 'С'))
+                            .count()
+                            == 2,
                     articulation,
                 });
                 start = end;

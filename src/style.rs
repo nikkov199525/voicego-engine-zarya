@@ -910,26 +910,30 @@ pub(crate) fn write_pcm(samples: &mut [f32], dst: &mut [i16], sr: u32, ceiling: 
     debug_assert_eq!(samples.len(), dst.len());
     if samples.iter().any(|v| v.abs() > ceiling) {
         let sr = sr.max(1) as f32;
-        let attack = (-1.0 / (0.004 * sr)).exp();
-        let release = (-1.0 / (0.018 * sr)).exp();
+        // Decay the excess above the ceiling. Decaying the whole peak
+        // releases almost instantly on small overshoots, so each cycle
+        // of a sustained vowel gets a separate burst of gain.
+        let attack = (-1.0 / (0.0015 * sr)).exp();
+        let release = (-1.0 / (0.0075 * sr)).exp();
         // Hold the gain through the crest of a waveform. Otherwise every
         // increasing sample on the way to a peak would hit the ceiling.
         let hold = (sr * 0.0015).round() as usize;
         let mut remaining = 0;
-        let mut peak = ceiling;
+        let mut peak = 0.0;
         let mut envelope = Vec::with_capacity(samples.len());
         for &v in samples.iter().rev() {
-            if v.abs() >= peak {
-                peak = v.abs();
+            let excess = (v.abs() - ceiling).max(0.0);
+            if excess >= peak {
+                peak = excess;
                 remaining = hold;
             } else if remaining > 0 {
                 remaining -= 1;
             } else {
-                peak = (peak * attack).max(v.abs()).max(ceiling);
+                peak = (peak * attack).max(excess);
             }
             envelope.push(peak);
         }
-        peak = ceiling;
+        peak = 0.0;
         remaining = 0;
         for (v, ahead) in samples.iter_mut().zip(envelope.into_iter().rev()) {
             if ahead >= peak {
@@ -940,7 +944,7 @@ pub(crate) fn write_pcm(samples: &mut [f32], dst: &mut [i16], sr: u32, ceiling: 
             } else {
                 peak = (peak * release).max(ahead);
             }
-            *v *= ceiling / peak;
+            *v *= ceiling / (ceiling + peak);
         }
     }
     for (slot, &v) in dst.iter_mut().zip(samples.iter()) {
@@ -1385,6 +1389,19 @@ breath_db = 0
         let mut muted = orig.clone();
         apply_output(&mut muted, 0.0, 0.0);
         assert!(muted.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn small_overloads_do_not_pump_between_voice_periods() {
+        let mut input = vec![12000.0; 2205];
+        input[220] = 25200.0;
+        input[330] = 25200.0;
+        let mut out = vec![0; input.len()];
+        write_pcm(&mut input, &mut out, 22050, OUTPUT_PEAK);
+        assert_eq!(out[220], 24000);
+        assert_eq!(out[330], 24000);
+        assert!(out[221..330].iter().all(|&v| (11400..11700).contains(&v)));
+        assert_eq!(out[2204], 12000);
     }
 
     #[test]

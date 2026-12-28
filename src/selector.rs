@@ -25,6 +25,7 @@ pub fn is_vowel_raw(c: char) -> bool {
             | '$'
             | 'J'
             | 'Y'
+            | 'H'
     )
 }
 
@@ -93,6 +94,7 @@ fn dur_base(ch: char) -> f64 {
         'S' => 1165.0,
         'I' => 608.3,
         'J' => 632.9,
+        'H' => 600.0,
         'L' => 510.5,
         'A' => 1021.1,
         'b' => 657.0,
@@ -157,6 +159,24 @@ pub fn target_ticks_ctx(ch: char, prev: char, next: char, word_start: bool, word
         log_d += -0.027;
     }
     log_d.exp()
+}
+
+/// In connected speech, stops have a short closure at the onset and a much
+/// longer one between vowels. Spell-out uses its own articulation model.
+pub(crate) fn speech_ticks(target: f64, prev: char, ch: char, next: char, stressed: bool) -> f64 {
+    match (prev, ch, next) {
+        ('#', 'p' | 'P' | 't', _) => 320.0,
+        ('#', 'k' | 'K', _) => 420.0,
+        ('#', 'v' | 'V', _) => 680.0,
+        ('#', 's' | 'S', _) => target.max(1000.0),
+        (_, 'p' | 't' | 'k', '#') => 1800.0,
+        ('N' | 'W', '$', '#') => 1800.0,
+        (_, 'i', '#') if stressed => 1700.0,
+        (_, 'p' | 'P' | 'k', _) => target.max(810.0),
+        (_, 't', _) => target.max(780.0),
+        (_, 'a', _) if stressed => target.max(960.0),
+        _ => target,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
