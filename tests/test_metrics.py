@@ -12,6 +12,15 @@ import metrics
 
 
 class MetricsTests(unittest.TestCase):
+    def test_gain_matched_comparison_and_peak_level(self):
+        x = [int(5000 * math.sin(2 * math.pi * 220 * i / 22050)) for i in range(6000)]
+        y = [2 * value for value in x]
+        result = metrics.evaluate(x, y)
+        self.assertAlmostEqual(result["level_delta_db"], -6.0206, places=3)
+        self.assertLess(result["level_matched_dtw"], result["dtw"])
+        self.assertEqual(result["peak_a"], max(abs(v) for v in x))
+        self.assertEqual(result["full_scale_a"], 0)
+
     def test_alignment_retains_original_frame_indices(self):
         a = [[0.0], [1.0], [2.0]]
         b = [[0.0], [0.0], [1.0], [2.0], [2.0]]

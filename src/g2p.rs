@@ -720,6 +720,12 @@ pub fn builtin_dictionary() -> Dictionary {
     )
     .expect("builtin stress overlay");
     d.load_typed_text(
+        DictKind::Stress,
+        include_str!("../dicts/en_stress.tsv"),
+        "builtin:en_stress.tsv",
+    )
+    .expect("builtin English stress dictionary");
+    d.load_typed_text(
         DictKind::Homograph,
         include_str!("../dicts/ru_homographs.tsv"),
         "builtin:ru_homographs.tsv",
@@ -2458,6 +2464,47 @@ fn word_to_phones_ctx(
         })
         .collect();
     let latin = lw.chars().any(|c| c.is_ascii_alphabetic());
+    let weak = marked_stress.is_none()
+        && next.is_some()
+        && if latin {
+            matches!(
+                lw.as_str(),
+                "a" | "an"
+                    | "the"
+                    | "of"
+                    | "to"
+                    | "in"
+                    | "and"
+                    | "or"
+                    | "for"
+                    | "is"
+                    | "was"
+                    | "are"
+                    | "be"
+                    | "you"
+                    | "your"
+            )
+        } else {
+            matches!(
+                lw.as_str(),
+                "в" | "во"
+                    | "на"
+                    | "за"
+                    | "по"
+                    | "к"
+                    | "ко"
+                    | "с"
+                    | "со"
+                    | "от"
+                    | "до"
+                    | "из"
+                    | "без"
+                    | "для"
+                    | "не"
+                    | "ни"
+                    | "и"
+            )
+        };
     if latin && lw.len() == 1 && prev.is_some_and(|s| s == "плюс" || s.eq_ignore_ascii_case("plus"))
     {
         return raw_sequence(crate::english::letter_name(lw.chars().next().unwrap()));
@@ -2475,15 +2522,28 @@ fn word_to_phones_ctx(
     }
     if let Some(e) = dict.words.get(&lw) {
         if let Some(ph) = e.phones.as_ref().filter(|_| marked_stress.is_none()) {
+            let mut ordinal = 0usize;
+            let mut english_accent = false;
             return ph
                 .iter()
                 .map(|p| {
-                    (
-                        p.clone(),
-                        p.chars()
-                            .next()
-                            .is_some_and(crate::selector::is_stressed_vowel_raw),
-                    )
+                    let c = p.chars().next().unwrap_or('#');
+                    let vowel = crate::selector::is_vowel_raw(c);
+                    let stressed = if vowel {
+                        let accent = e.stress.map_or_else(
+                            || {
+                                crate::selector::is_stressed_vowel_raw(c)
+                                    && (!latin || !english_accent)
+                            },
+                            |stress| ordinal == stress,
+                        );
+                        ordinal += 1;
+                        english_accent |= accent;
+                        accent
+                    } else {
+                        false
+                    };
+                    (p.clone(), stressed && !weak)
                 })
                 .collect();
         }
@@ -2512,7 +2572,13 @@ fn word_to_phones_ctx(
         _ => None,
     };
     if let Some(s) = fixed_opt {
-        return raw_sequence(s);
+        let mut phones = raw_sequence(s);
+        if weak {
+            for (_, stress) in &mut phones {
+                *stress = false;
+            }
+        }
+        return phones;
     }
     let homograph = marked_stress.or_else(|| resolve_homograph_stress(&lw, prev, next, dict));
     let stress = stress_of_word_ctx(&lw, dict, homograph).unwrap_or(0);
@@ -2597,7 +2663,7 @@ fn word_to_phones_ctx(
         }
         if is_vowel_char(c) {
             vord += 1;
-            let stressed = vord == stress as i32 || c == 'ё';
+            let stressed = (!weak && vord == stress as i32) || c == 'ё';
             let prev_char = if i > 0 { Some(chars[i - 1]) } else { None };
             let iotable = matches!(c, 'е' | 'ё' | 'ю' | 'я');
             let iotated = iotable
@@ -2610,7 +2676,7 @@ fn word_to_phones_ctx(
                 || prev_phoneme_soft;
             let after_hard_sib = matches!(prev_char, Some('ж') | Some('ш') | Some('ц'));
             let after_ts = matches!(prev_char, Some('ц'));
-            let first_pretonic = vord + 1 == stress as i32;
+            let first_pretonic = weak || vord + 1 == stress as i32;
             if iotated {
                 out.push('j');
             }
@@ -3449,7 +3515,12 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 } else {
                     prev_surface.as_deref()
                 };
-                let ph = word_to_phones_ctx(&w, dict, prev, next_surface.as_deref());
+                let next = if pause > 0 {
+                    None
+                } else {
+                    next_surface.as_deref()
+                };
+                let ph = word_to_phones_ctx(&w, dict, prev, next);
                 let latin = w.bytes().any(|b| b.is_ascii_alphabetic());
                 let n = ph.len();
                 for (pi, (sym, stressed)) in ph.into_iter().enumerate() {

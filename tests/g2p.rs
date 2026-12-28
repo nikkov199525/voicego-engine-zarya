@@ -93,6 +93,9 @@ fn navigation_words_match_explicit_stress() {
         assert_eq!(raw_one(word), raw_one(marked), "{word}");
     }
     assert!(raw_one("изменён").starts_with("#i"));
+    assert!(raw_one("на улице").starts_with("#n^"));
+    assert!(raw_one("по дороге").starts_with("#p^"));
+    assert_eq!(raw_one("на"), "#na#");
     assert_eq!(raw_one("checked"), "#Qekt#");
     assert_eq!(raw_one("try"), "#traj#");
 }
