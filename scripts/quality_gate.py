@@ -8,7 +8,7 @@ Each pair is evaluated with tools/metrics.py; the gate enforces aggregate and
 per-pair bounds on duration ratio, log-band spectral correlation, DTW cost,
 energy-envelope correlation, F0 accuracy and click/shimmer continuity.
 """
-import argparse, json, os, sys
+import argparse, json, os, sys, statistics, wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'tools'))
@@ -37,55 +37,58 @@ def main():
 
     pairs = []
     for spec in args.pair:
-        if ':' not in spec:
+        # A Windows drive prefix is part of the filename, not the pair separator.
+        start = 2 if len(spec) > 2 and spec[1] == ':' and spec[0].isalpha() else 0
+        sep = spec.find(':', start)
+        if sep < 0:
             ap.error(f'bad --pair {spec!r}, expected OWN:REF')
-        own, ref = spec.split(':', 1)
+        own, ref = spec[:sep], spec[sep+1:]
+        if not own or not ref:
+            ap.error(f'bad --pair {spec!r}, expected OWN:REF')
         pairs.append((own, ref))
+    if bool(args.own_prefix) != bool(args.ref_dir):
+        ap.error('--own-prefix and --ref-dir must be supplied together')
     if args.own_prefix and args.ref_dir:
         own_files = sorted(f for f in os.listdir(args.own_prefix) if f.endswith('.wav'))
         ref_files = sorted(f for f in os.listdir(args.ref_dir) if f.endswith('.wav'))
-        if len(own_files) != len(ref_files):
-            ap.error(f'pair count mismatch: {len(own_files)} own vs {len(ref_files)} ref')
-        for o, r in zip(own_files, ref_files):
-            pairs.append((os.path.join(args.own_prefix, o), os.path.join(args.ref_dir, r)))
+        if own_files != ref_files:
+            ap.error(f'WAV filename mismatch: own-only {sorted(set(own_files)-set(ref_files))}; '
+                     f'ref-only {sorted(set(ref_files)-set(own_files))}')
+        for name in own_files:
+            pairs.append((os.path.join(args.own_prefix, name), os.path.join(args.ref_dir, name)))
     if not pairs:
         ap.error('no pairs supplied')
 
     rows = []
     for own, ref in pairs:
-        xa, sra = metrics.read_wav(own)
-        xb, srb = metrics.read_wav(ref)
-        fa = metrics.band_features(xa); fb = metrics.band_features(xb)
-        n = min(len(fa), len(fb))
-        ra = metrics.resample_frames(fa, n); rb = metrics.resample_frames(fb, n)
-        flata = [v for fr in ra for v in fr]; flatb = [v for fr in rb for v in fr]
-        lc = metrics.corr(flata, flatb)
-        lsd = (sum((flata[i] - flatb[i]) ** 2 for i in range(len(flata))) / max(1, len(flata))) ** 0.5
-        dtw = metrics.dtw_cost(ra, rb)
-        ec = metrics.corr(metrics.env(xa), metrics.env(xb))
-        f0a = metrics.f0_track(xa, sra); f0b = metrics.f0_track(xb, srb)
-        fm = metrics.f0_metrics(f0a, f0b)
-        ca = metrics.click_metrics(xa); cb = metrics.click_metrics(xb)
+        try:
+            m = metrics.compare(own, ref, os.path.basename(own))
+        except (ValueError, OSError, wave.Error) as exc:
+            ap.error(str(exc))
+        fm, ca, cb = m['f0'], m['clicks_a'], m['clicks_b']
+        if m['duration_ratio'] is None or m['rms_b'] == 0:
+            ap.error(f'{ref}: empty or silent reference')
         row = dict(
             own=own, ref=ref,
-            dur_ratio=len(xa) / max(1, len(xb)),
-            logband_corr=lc, lsd=lsd, dtw=dtw, env_corr=ec,
+            dur_ratio=m['duration_ratio'],
+            logband_corr=m['logband_corr'], lsd=m['lsd'], dtw=m['dtw'], env_corr=m['env_corr'],
             f0_corr=fm['f0_corr'], f0_mae_st=fm['f0_mae_st'],
             f0_med_a=fm['median_a'], f0_med_b=fm['median_b'],
             clicks_k_a=ca['clicks_per_k'], clicks_k_b=cb['clicks_per_k'],
             peakdiff_a=ca['peakdiff_rms'], peakdiff_b=cb['peakdiff_rms'],
             shimmer_a=ca['shimmer'], shimmer_b=cb['shimmer'],
-            samples_a=len(xa), samples_b=len(xb),
+            samples_a=m['samples_a'], samples_b=m['samples_b'],
+            rms_a=m['rms_a'], rms_b=m['rms_b'],
+            f0_paired_frames=fm['paired_voiced_frames'],
+            voiced_a=fm['voiced_a'], voiced_b=fm['voiced_b'],
+            roughness_a=ca['roughness_per_k'], roughness_b=cb['roughness_per_k'],
         )
         rows.append(row)
-        print(f"{os.path.basename(own)} vs {os.path.basename(ref)}: "
-              f"dur {row['dur_ratio']:.3f} logband {lc:.3f} LSD {lsd:.2f} DTW {dtw:.2f} "
-              f"env {ec:.3f} F0corr {row['f0_corr']:.3f} F0MAE {row['f0_mae_st']:.2f}st "
-              f"clicks/k {row['clicks_k_a']:.1f}/{row['clicks_k_b']:.1f} "
-              f"shimmer {row['shimmer_a']:.2f}/{row['shimmer_b']:.2f}")
 
     n = len(rows)
-    mean = lambda key: sum(r[key] for r in rows) / n
+    def mean(key):
+        values = [r[key] for r in rows if r[key] is not None]
+        return sum(values) / len(values) if values else None
     errs = []
     check = lambda cond, msg: None if cond else errs.append(msg)
     # aggregate checks
@@ -93,6 +96,10 @@ def main():
     check(sum(dur_devs) / n <= args.max_dur_dev_mean,
           f"mean duration deviation {sum(dur_devs)/n:.3f} > {args.max_dur_dev_mean}")
     for r in rows:
+        check(r['samples_a'] > 0 and r['rms_a'] > 0,
+              f"{os.path.basename(r['own'])} empty or silent output")
+        check(r['f0_corr'] is not None and r['f0_mae_st'] is not None,
+              f"{os.path.basename(r['own'])} insufficient paired voiced frames")
         check(abs(r['dur_ratio'] - 1.0) <= args.max_dur_dev_each,
               f"{os.path.basename(r['own'])} duration ratio {r['dur_ratio']:.3f}")
         check(r['logband_corr'] >= args.min_logband_each,
@@ -110,10 +117,11 @@ def main():
           f"mean DTW {mean('dtw'):.2f} > {args.max_dtw_mean}")
     check(mean('env_corr') >= args.min_env_mean,
           f"mean env corr {mean('env_corr'):.3f} < {args.min_env_mean}")
-    check(mean('f0_corr') >= args.min_f0_corr_mean,
-          f"mean F0 corr {mean('f0_corr'):.3f} < {args.min_f0_corr_mean}")
-    check(mean('f0_mae_st') <= args.max_f0_mae_mean,
-          f"mean F0 MAE {mean('f0_mae_st'):.2f}st > {args.max_f0_mae_mean}")
+    f0_corr, f0_mae = mean('f0_corr'), mean('f0_mae_st')
+    check(f0_corr is not None and f0_corr >= args.min_f0_corr_mean,
+          f"mean F0 corr {f0_corr} < {args.min_f0_corr_mean}")
+    check(f0_mae is not None and f0_mae <= args.max_f0_mae_mean,
+          f"mean F0 MAE {f0_mae} > {args.max_f0_mae_mean}st")
 
     summary = dict(
         pairs=n,
@@ -121,7 +129,10 @@ def main():
         logband_mean=mean('logband_corr'), logband_min=min(r['logband_corr'] for r in rows),
         dtw_mean=mean('dtw'), dtw_max=max(r['dtw'] for r in rows),
         env_mean=mean('env_corr'),
-        f0_corr_mean=mean('f0_corr'), f0_corr_median=sorted(r['f0_corr'] for r in rows)[n // 2],
+        f0_corr_mean=f0_corr,
+        f0_corr_median=statistics.median(r['f0_corr'] for r in rows if r['f0_corr'] is not None)
+            if f0_corr is not None else None,
+        f0_valid_pairs=sum(r['f0_corr'] is not None for r in rows),
         f0_mae_mean=mean('f0_mae_st'),
         clicks_mean=mean('clicks_k_a'), clicks_ref_mean=mean('clicks_k_b'),
         shimmer_mean=mean('shimmer_a'), shimmer_ref_mean=mean('shimmer_b'),

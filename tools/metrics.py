@@ -8,14 +8,15 @@ correlation), click score and shimmer. Pure Python (no numpy).
 import sys, wave, struct, math
 
 def read_wav(path):
-    w = wave.open(path, 'rb')
-    n = w.getnframes(); sr = w.getframerate(); ch = w.getnchannels()
-    raw = w.readframes(n)
-    if ch == 1:
-        x = list(struct.unpack('<%dh' % n, raw))
-    else:
-        v = struct.unpack('<%dh' % (n * ch), raw); x = [v[i * ch] for i in range(n)]
-    return x, sr
+    with wave.open(path, 'rb') as w:
+        n = w.getnframes()
+        sr = w.getframerate()
+        if w.getnchannels() != 1 or w.getsampwidth() != 2 or sr != 22050:
+            raise ValueError(f"{path}: expected mono S16 PCM at 22050 Hz")
+        raw = w.readframes(n)
+        if len(raw) != 2 * n:
+            raise ValueError(f"{path}: truncated PCM")
+    return list(struct.unpack('<%dh' % n, raw)), sr
 
 def rms(x):
     if not x: return 0.0
@@ -109,11 +110,11 @@ def downsample4(x):
     n = len(x) // 4
     return [(x[4 * i] + x[4 * i + 1] + x[4 * i + 2] + x[4 * i + 3]) * 0.25 for i in range(n)]
 
-def f0_track(x, sr=22050, fmin=100.0, fmax=400.0):
+def f0_track(x, sr=22050, fmin=70.0, fmax=500.0):
     # Autocorrelation F0 on 4x decimated signal, 46 ms window, 23 ms hop.
     y = downsample4(x); fs = sr / 4.0
     win = 256; hop = 128
-    lag_min = int(fs / fmax); lag_max = int(fs / fmin)
+    lag_min = max(3, int(fs / fmax)); lag_max = min(win - 8, math.ceil(fs / fmin))
     if len(y) < win: return []
     # window energy normalisation; parabolic interpolation around peak
     out = []
@@ -121,35 +122,30 @@ def f0_track(x, sr=22050, fmin=100.0, fmax=400.0):
     for st in range(0, len(y) - win + 1, hop):
         seg = y[st:st + win]
         e = sum(v * v for v in seg) / win
-        if e < 1e-6 * global_rms * global_rms * 100 + 4.0:
+        if e < (0.025 * global_rms) ** 2 + 4.0:
             out.append((st * 4 + win * 2, 0.0, 0.0))
             continue
         # remove mean
         mu = sum(seg) / win
         s = [v - mu for v in seg]
-        e0 = sum(v * v for v in s) + 1e-9
-        best_lag = 0; best = -1.0
-        for lag in range(lag_min, min(lag_max, win - 8)):
-            c = 0.0
-            for i in range(win - lag):
-                c += s[i] * s[i + lag]
-            c /= e0
-            if c > best:
-                best = c; best_lag = lag
+        energy = [0.0]
+        for v in s:
+            energy.append(energy[-1] + v * v)
+        ac = {}
+        for lag in range(lag_min, lag_max + 1):
+            c = sum(a * b for a, b in zip(s, s[lag:]))
+            ac[lag] = c / math.sqrt(energy[win - lag] * (energy[-1] - energy[lag]) + 1e-9)
+        peaks = [lag for lag in range(lag_min + 1, lag_max)
+                 if ac[lag] >= ac[lag - 1] and ac[lag] > ac[lag + 1]]
+        best = max((ac[lag] for lag in peaks), default=0.0)
+        best_lag = next((lag for lag in peaks if ac[lag] >= max(0.55, best * 0.90)), 0)
         # local peak refinement (parabolic)
-        if best_lag and best > 0.30:
-            def ac(l):
-                c = 0.0
-                for i in range(win - l):
-                    c += s[i] * s[i + l]
-                return c / e0
-            ym = ac(best_lag - 1) if best_lag > lag_min else best
-            y0 = best
-            yp = ac(best_lag + 1) if best_lag + 1 < min(lag_max, win - 8) else best
+        if best_lag:
+            ym, y0, yp = (ac[best_lag - 1], ac[best_lag], ac[best_lag + 1])
             den = ym - 2 * y0 + yp
             delta = 0.5 * (ym - yp) / den if abs(den) > 1e-12 else 0.0
             lag = best_lag + max(-0.5, min(0.5, delta))
-            out.append((st * 4 + win * 2, fs / lag, min(1.0, max(0.0, best))))
+            out.append((st * 4 + win * 2, fs / lag, min(1.0, max(0.0, y0))))
         else:
             out.append((st * 4 + win * 2, 0.0, max(0.0, best)))
     return out
@@ -157,71 +153,60 @@ def f0_track(x, sr=22050, fmin=100.0, fmax=400.0):
 def f0_metrics(fa, fb):
     va = [(t, f) for t, f, c in fa if f > 0]
     vb = [(t, f) for t, f, c in fb if f > 0]
-    if not va or not vb:
-        return dict(median_a=0.0, median_b=0.0, voiced_a=0.0, voiced_b=0.0,
-                    f0_corr=0.0, f0_mae_st=0.0)
-    ma = sorted(f for _, f in va)[len(va) // 2]
-    mb = sorted(f for _, f in vb)[len(vb) // 2]
-    # time-normalised interpolation of log F0 over [0,1] for roughly comparable contour
-    def norm(track):
-        t0 = track[0][0]; t1 = max(1, track[-1][0])
-        return [math.log(f) for _, f in track], [(t - t0) / (t1 - t0) for t, _ in track]
-    la, ta = norm(va); lb, tb = norm(vb)
-    # sample both at 64 normalised positions with nearest-neighbour/log interp
-    def sample(logf, tt):
-        res = []
-        for k in range(64):
-            p = k / 63.0
-            # find bracketing
-            lo = 0
-            while lo + 1 < len(tt) and tt[lo + 1] < p: lo += 1
-            hi = min(len(tt) - 1, lo + 1)
-            if hi == lo: v = logf[lo]
-            else:
-                w = (p - tt[lo]) / max(1e-9, tt[hi] - tt[lo])
-                w = max(0.0, min(1.0, w)); v = logf[lo] * (1 - w) + logf[hi] * w
-            res.append(v)
-        return res
-    sa = sample(la, ta); sb = sample(lb, tb)
-    c = corr(sa, sb)
-    mae_st = sum(abs(a - b) for a, b in zip(sa, sb)) / len(sa) * (12.0 / math.log(2.0))
+    ma = sorted(f for _, f in va)[len(va) // 2] if va else 0.0
+    mb = sorted(f for _, f in vb)[len(vb) // 2] if vb else 0.0
+    # Align on the whole utterance timeline, excluding unvoiced frame pairs.
+    # A missing/unvoiced pitch track cannot have a zero pitch error.
+    n = min(len(fa), len(fb))
+    paired = []
+    for i in range(n):
+        a = fa[round(i * (len(fa) - 1) / max(1, n - 1))][1]
+        b = fb[round(i * (len(fb) - 1) / max(1, n - 1))][1]
+        if a > 0 and b > 0:
+            paired.append((math.log(a), math.log(b)))
+    c = corr(*zip(*paired)) if len(paired) >= 2 else None
+    mae_st = (sum(abs(a - b) for a, b in paired) / len(paired)
+              * (12.0 / math.log(2.0))) if paired else None
     return dict(median_a=ma, median_b=mb,
                 voiced_a=len(va) / max(1, len(fa)), voiced_b=len(vb) / max(1, len(fb)),
-                f0_corr=c, f0_mae_st=mae_st)
+                f0_corr=c, f0_mae_st=mae_st, paired_voiced_frames=len(paired))
 
 def click_metrics(x):
     """Discontinuity and rough-voice metrics.
 
-    clicks_per_k counts isolated second-difference outliers (a single-sample
-    discontinuity) above 0.8x global RMS per 1000 samples; peakdiff_rms is the
+    clicks_per_k counts large isolated first-difference outliers relative to
+    the surrounding samples. roughness_per_k counts large second differences.
+    These are waveform discontinuity proxies; peakdiff_rms is the
     maximum first-difference divided by RMS; shimmer is the mean absolute
     frame-to-frame log-RMS difference over 20 ms frames.
     """
     if len(x) < 3:
-        return dict(clicks_per_k=0.0, jumps=0, peakdiff_rms=0.0, shimmer=0.0)
+        return dict(clicks_per_k=0.0, roughness_per_k=0.0, jumps=0, peakdiff_rms=0.0, shimmer=0.0)
     r = rms(x) + 1e-9
     clicks = 0
-    maxdiff = 0
-    for i in range(1, len(x) - 1):
-        d = abs(x[i] - x[i - 1])
-        if d > maxdiff: maxdiff = d
-        sd = abs(2 * x[i] - x[i - 1] - x[i + 1])
-        if sd > 0.8 * r:
+    diffs = [abs(b - a) for a, b in zip(x, x[1:])]
+    maxdiff = max(diffs)
+    rough = sum(abs(2 * x[i] - x[i - 1] - x[i + 1]) > 0.8 * r
+                for i in range(1, len(x) - 1))
+    for i in range(4, len(diffs) - 4):
+        d = diffs[i]
+        neighbours = diffs[i - 4:i] + diffs[i + 1:i + 5]
+        if d > 0.8 * r and d > 4 * (sum(neighbours) / len(neighbours) + 1):
             clicks += 1
     clicks_per_k = clicks * 1000.0 / len(x)
     hop = 220; win = 440
     rs = []
-    for st in range(0, len(x) - win, hop):
+    for st in range(0, len(x) - win + 1, hop):
         e = rms(x[st:st + win])
         if e > 0.02 * r:
             rs.append(math.log(e + 1.0))
     sh = 0.0
     if len(rs) > 2:
         sh = sum(abs(rs[i] - rs[i - 1]) for i in range(1, len(rs))) / (len(rs) - 1)
-    return dict(clicks_per_k=clicks_per_k, jumps=clicks, peakdiff_rms=maxdiff / r, shimmer=sh)
+    return dict(clicks_per_k=clicks_per_k, roughness_per_k=rough * 1000.0 / len(x),
+                jumps=clicks, peakdiff_rms=maxdiff / r, shimmer=sh)
 
-def compare(pa, pb, label=''):
-    xa, sra = read_wav(pa); xb, srb = read_wav(pb)
+def evaluate(xa, xb, sr=22050):
     fa = band_features(xa); fb = band_features(xb)
     na = min(len(fa), len(fb))
     ra = resample_frames(fa, na); rb = resample_frames(fb, na)
@@ -229,16 +214,28 @@ def compare(pa, pb, label=''):
     lc = corr(flata, flatb)
     lsd = math.sqrt(sum((flata[i] - flatb[i]) ** 2 for i in range(len(flata))) / max(1, len(flata)))
     dtw = dtw_cost(ra, rb)
-    ec = corr(env(xa), env(xb))
-    f0a = f0_track(xa, sra); f0b = f0_track(xb, srb)
+    ea = [[v] for v in env(xa)]; eb = [[v] for v in env(xb)]
+    ne = min(len(ea), len(eb))
+    ec = corr([v[0] for v in resample_frames(ea, ne)],
+              [v[0] for v in resample_frames(eb, ne)])
+    f0a = f0_track(xa, sr); f0b = f0_track(xb, sr)
     fm = f0_metrics(f0a, f0b)
     ca = click_metrics(xa); cb = click_metrics(xb)
-    dr = len(xa) / max(1, len(xb))
-    print(f"{label}: dur {len(xa)}/{len(xb)} ratio {dr:.3f} | logband corr {lc:.3f} LSD {lsd:.2f} DTW {dtw:.2f} | env {ec:.3f} | "
-          f"F0 med {fm['median_a']:.0f}/{fm['median_b']:.0f}Hz corr {fm['f0_corr']:.3f} MAE {fm['f0_mae_st']:.1f}st voiced {fm['voiced_a']:.2f}/{fm['voiced_b']:.2f} | "
-          f"clicks/k {ca['clicks_per_k']:.1f}/{cb['clicks_per_k']:.1f} peakdiff/rms {ca['peakdiff_rms']:.2f}/{cb['peakdiff_rms']:.2f} shimmer {ca['shimmer']:.2f}/{cb['shimmer']:.2f}")
+    dr = len(xa) / len(xb) if xb else None
     return dict(duration_ratio=dr, logband_corr=lc, lsd=lsd, dtw=dtw, env_corr=ec,
-                f0=fm, clicks_a=ca, clicks_b=cb)
+                f0=fm, clicks_a=ca, clicks_b=cb, rms_a=rms(xa), rms_b=rms(xb),
+                samples_a=len(xa), samples_b=len(xb))
+
+def compare(pa, pb, label=''):
+    xa, sr = read_wav(pa); xb, _ = read_wav(pb)
+    m = evaluate(xa, xb, sr)
+    fm, ca, cb = m['f0'], m['clicks_a'], m['clicks_b']
+    fmt = lambda value, digits: f"{value:.{digits}f}" if value is not None else "n/a"
+    dr, lc, lsd, dtw, ec = (m[k] for k in ('duration_ratio', 'logband_corr', 'lsd', 'dtw', 'env_corr'))
+    print(f"{label}: dur {len(xa)}/{len(xb)} ratio {fmt(dr, 3)} | logband corr {lc:.3f} LSD {lsd:.2f} DTW {dtw:.2f} | env {ec:.3f} | "
+          f"F0 med {fm['median_a']:.0f}/{fm['median_b']:.0f}Hz corr {fmt(fm['f0_corr'], 3)} MAE {fmt(fm['f0_mae_st'], 1)}st voiced {fm['voiced_a']:.2f}/{fm['voiced_b']:.2f} | "
+          f"clicks/k {ca['clicks_per_k']:.1f}/{cb['clicks_per_k']:.1f} peakdiff/rms {ca['peakdiff_rms']:.2f}/{cb['peakdiff_rms']:.2f} shimmer {ca['shimmer']:.2f}/{cb['shimmer']:.2f}")
+    return m
 
 if __name__ == '__main__':
     if len(sys.argv) < 3:
