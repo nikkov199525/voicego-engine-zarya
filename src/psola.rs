@@ -501,6 +501,78 @@ pub(crate) fn scale_character(
     scale_timeline(x, sr, rate, Some((speech, user_rate)), out);
 }
 
+/// Rank offsets on a low-pass, quarter-rate grid, then refine at half and
+/// full rate. This leaves enough budget to compare every sample at the cut.
+fn align_overlap(
+    tail: &[i16],
+    input: &[i16],
+    expected: usize,
+    last_source: usize,
+    search: usize,
+) -> usize {
+    let lo = expected.saturating_sub(search);
+    let hi = (expected + search).min(last_source);
+    let mut best = expected;
+    for step in [4usize, 2, 1] {
+        let radius = if step == 4 { search } else { 3 * step };
+        let start = best.saturating_sub(radius).max(lo);
+        let end = (best + radius).min(hi);
+        let mut score_max = f64::NEG_INFINITY;
+        let sum = |chunk: &[i16]| chunk.iter().map(|&x| i32::from(x)).sum::<i32>() as f64;
+        for offset in (start..=end).step_by(step).chain(std::iter::once(expected)) {
+            let incoming = &input[offset..offset + tail.len()];
+            let mut dot = 0.0;
+            let mut ea = 0.0;
+            let mut eb = 0.0;
+            for (a, b) in tail.chunks_exact(step).zip(incoming.chunks_exact(step)) {
+                let (a, b) = (sum(a), sum(b));
+                dot += a * b;
+                ea += a * a;
+                eb += b * b;
+            }
+            let score = dot / (ea * eb + 1.0).sqrt()
+                - 0.01 * offset.abs_diff(expected) as f64 / search as f64;
+            if score > score_max {
+                best = offset;
+                score_max = score;
+            }
+        }
+    }
+    best
+}
+
+/// A short name has few voiced periods. Check every possible phase to
+/// avoid losing a brief onset or release in the coarse search.
+fn align_short(
+    tail: &[i16],
+    input: &[i16],
+    expected: usize,
+    last_source: usize,
+    search: usize,
+) -> usize {
+    let mut best = expected;
+    let mut score_max = f64::NEG_INFINITY;
+    for offset in expected.saturating_sub(search)..=(expected + search).min(last_source) {
+        let mut dot = 0.0;
+        let mut ea = 0.0;
+        let mut eb = 0.0;
+        for i in (0..tail.len()).step_by(2) {
+            let a = f64::from(tail[i]);
+            let b = f64::from(input[offset + i]);
+            dot += a * b;
+            ea += a * a;
+            eb += b * b;
+        }
+        let score =
+            dot / (ea * eb + 1.0).sqrt() - 0.01 * offset.abs_diff(expected) as f64 / search as f64;
+        if score > score_max {
+            best = offset;
+            score_max = score;
+        }
+    }
+    best
+}
+
 fn scale_timeline(
     x: &[i16],
     sr: u32,
@@ -537,11 +609,14 @@ fn scale_timeline(
     let search = (sr as usize / 200).max(1);
     let last_source = x.len() - window;
     let last_target = target - window;
-    let speech_timing = character.and_then(|(speech, user_rate)| {
-        let start = speech.start as f64 / user_rate as f64;
-        let end = target as f64 - (x.len() - speech.end) as f64 / user_rate as f64;
-        (end - start > window as f64).then_some((speech, start, end, user_rate as f64))
-    });
+    let short = character.is_some();
+    let speech_timing = character
+        .filter(|(_, user_rate)| (rate - user_rate).abs() > 0.001)
+        .and_then(|(speech, user_rate)| {
+            let start = speech.start as f64 / user_rate as f64;
+            let end = target as f64 - (x.len() - speech.end) as f64 / user_rate as f64;
+            (end - start > window as f64).then_some((speech, start, end, user_rate as f64))
+        });
     out.reserve(target);
     out.extend_from_slice(&x[..window]);
     let mut pos = 0;
@@ -566,29 +641,13 @@ fn scale_timeline(
         } else {
             expected.min(last_source)
         };
-        let mut best = expected;
-        if pos != last_target {
-            let mut best_score = f64::NEG_INFINITY;
-            for candidate in expected.saturating_sub(search)..=(expected + search).min(last_source)
-            {
-                let mut dot = 0.0;
-                let mut ea = 0.0;
-                let mut eb = 0.0;
-                for i in (0..overlap).step_by(2) {
-                    let a = out[pos + i] as f64;
-                    let b = x[candidate + i] as f64;
-                    dot += a * b;
-                    ea += a * a;
-                    eb += b * b;
-                }
-                let score = dot / (ea * eb + 1.0).sqrt()
-                    - 0.01 * candidate.abs_diff(expected) as f64 / search as f64;
-                if score > best_score {
-                    best = candidate;
-                    best_score = score;
-                }
-            }
-        }
+        let best = if pos == last_target {
+            last_source
+        } else if short {
+            align_short(&out[pos..], x, expected, last_source, search)
+        } else {
+            align_overlap(&out[pos..], x, expected, last_source, search)
+        };
         let mut dot = 0.0f64;
         let mut left_energy = 0.0f64;
         let mut right_energy = 0.0f64;
@@ -688,6 +747,22 @@ pub fn apply_pitch_contour<F: Fn(f64) -> f32>(
     let mut out = Vec::new();
     contour_core(x, sr, |ts, _src, _base| factor(ts), sc, false, &mut out);
     out
+}
+
+/// A relative user adjustment preserves the contour of selected speech.
+pub(crate) fn shift_pitch_into(
+    x: &[i16],
+    sr: u32,
+    multiplier: f32,
+    sc: &mut PsolaScratch,
+    out: &mut Vec<i16>,
+) {
+    if multiplier == 1.0 {
+        out.clear();
+        out.extend_from_slice(x);
+    } else {
+        contour_core(x, sr, |_, _, _| multiplier, sc, true, out);
+    }
 }
 
 /// Target absolute F0 shaping: `target(time_sec, base_f0)` returns desired Hz.
@@ -1022,6 +1097,28 @@ mod tests {
         };
         assert!(rms(&out[2205..2315]) > 1.15 * rms(&incoming[..110]));
         assert_eq!(&out[out.len() - 300..], &incoming[incoming.len() - 300..]);
+    }
+
+    #[test]
+    fn relative_pitch_keeps_the_recorded_contour_at_unity() {
+        let mut x = sine(4400, 240.0, 22050.0);
+        x.extend(sine(4400, 160.0, 22050.0));
+        let mut scratch = PsolaScratch::default();
+        let mut out = vec![1; 16];
+        shift_pitch_into(&x, 22050, 1.0, &mut scratch, &mut out);
+        assert_eq!(out, x);
+        shift_pitch_into(&x, 22050, 1.2, &mut scratch, &mut out);
+        assert_eq!(out.len(), x.len());
+        assert_ne!(out, x);
+    }
+
+    #[test]
+    fn alignment_refines_to_a_sample_and_keeps_quiet_frames_in_place() {
+        let x = sine(900, 187.0, 22050.0);
+        for expected in [190, 201, 218] {
+            assert_eq!(align_overlap(&x[207..482], &x, expected, 625, 42), 207);
+        }
+        assert_eq!(align_overlap(&[0; 20], &[0; 64], 21, 44, 13), 21);
     }
 
     #[test]
