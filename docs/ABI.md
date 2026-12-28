@@ -56,7 +56,7 @@ ranges below.
 | `flags` | 0 | `ZARYA_TTS_PARAM_*` | force explicit style-field overrides |
 | `pitch_semitones` | 0.0 | [-5.0, 7.0] | added to pitch/contour and preset pitch |
 | `formant_scale` | 1.0 | [0.90, 1.10] | spectral-envelope frequency-axis warp |
-| `eq_low_db` | 0.0 | [-3.0, 3.0] | low shelf ~200 Hz |
+| `eq_low_db` | 0.0 | [-3.0, 3.0] | low shelf ~250 Hz |
 | `eq_presence_db` | 0.0 | [-2.5, 2.5] | peaking EQ ~3 kHz, Q 1.2 |
 | `eq_high_db` | 0.0 | [-3.0, 3.0] | high shelf ~5 kHz |
 | `breath_db` | 0.0 | 0 or [-30.0, -12.0] | negative dB relative to voiced RMS; 0/non-negative disables |

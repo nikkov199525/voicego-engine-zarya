@@ -3,7 +3,7 @@
 #   word       lowercase Cyrillic word
 #   condition  "-" (default override), "prev=WORD", "next=WORD", or
 #              "prev=WORD&next=WORD"; condition tokens match the adjacent
-#              lowercase word token (skip punctuation).
+#              lowercase word token. prev= can also match two consecutive words.
 #   N          1-based stressed vowel ordinal.
 # Rules are tried in file order; a matching condition wins over the stress
 # dictionary, whose entry remains the fallback.
@@ -25,12 +25,32 @@
 замок	prev=закрыл	2
 замок	prev=сломался	2
 замок	prev=средневековый	1
+замок	prev=вошёл в	1
+замок	prev=вошел в	1
+замок	prev=вошла в	1
+замок	prev=вошли в	1
+замок	prev=войти в	1
+замок	prev=ехали в	1
+замок	prev=идём в	1
+замок	prev=поехать в	1
+замок	prev=попасть в	1
+замок	prev=экскурсия в	1
+замок	prev=ключ в	2
+замок	prev=вставить в	2
+замок	prev=вставил в	2
 замок	next=на	2
 замка	prev=от	2
 замка	prev=дверного	2
 замка	prev=древнего	1
 замка	prev=старинного	1
 замка	prev=каменного	1
+замка	prev=вышел из	1
+замка	prev=вышли из	1
+замка	prev=вышла из	1
+замка	prev=стены	1
+замка	prev=башня	1
+замка	prev=ворота	1
+замка	prev=ключ из	2
 замки	prev=дверные	2
 замки	prev=древние	1
 замки	prev=старинные	1

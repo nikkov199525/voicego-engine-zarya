@@ -135,7 +135,7 @@ range; invalid values fail pack validation when the pack is opened):
 |---|---|---|
 | `pitch_semitones` | -5.0 … 7.0 | added to pitch/PSOLA contour |
 | `formant_scale` | 0.90 … 1.10 | spectral-envelope frequency warp |
-| `eq_low_db` | -3.0 … 3.0 | low shelf ~200 Hz |
+| `eq_low_db` | -3.0 … 3.0 | low shelf ~250 Hz |
 | `eq_presence_db` | -2.5 … 2.5 | presence peak ~3 kHz |
 | `eq_high_db` | -3.0 … 3.0 | high shelf ~5 kHz |
 | `breath_db` | 0 (off) or -30.0 … -12.0 | breath noise dB relative to voiced RMS |

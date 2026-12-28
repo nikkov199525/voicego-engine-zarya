@@ -116,7 +116,7 @@ the pack is opened; see [docs/VOICE_PACK.md](docs/VOICE_PACK.md)).
 The chain runs per phrase in this order: unit selection and joining →
 formant spectral-envelope warp (pre-PSOLA, no added lookahead) → TD-PSOLA
 duration/F0 including preset `pitch_semitones` → envelope-shaped breath noise
-(on voiced regions) → three-band biquad EQ (low shelf ~200 Hz, presence peak
+(on voiced regions) → three-band biquad EQ (low shelf ~250 Hz, presence peak
 ~3 kHz, high shelf ~5 kHz) → tone/gain and soft limiter → PCM chunks. Neutral
 rendering bypasses the optional style effects and applies the voice's calibrated
 output gain. Isolated character names have an optional additional gain.

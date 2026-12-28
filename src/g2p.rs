@@ -48,6 +48,7 @@ pub(crate) struct PlannedSegment {
 pub(crate) struct PhoneFeatures {
     pub english: bool,
     pub stressed: bool,
+    pub spelled: Option<char>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -715,12 +716,6 @@ pub fn builtin_dictionary() -> Dictionary {
     .expect("builtin stress dictionary");
     d.load_typed_text(
         DictKind::Stress,
-        include_str!("../dicts/ru_stress_overlay.tsv"),
-        "builtin:ru_stress_overlay.tsv",
-    )
-    .expect("builtin stress overlay");
-    d.load_typed_text(
-        DictKind::Stress,
         include_str!("../dicts/en_stress.tsv"),
         "builtin:en_stress.tsv",
     )
@@ -1125,6 +1120,12 @@ pub fn builtin_dictionary() -> Dictionary {
     d.insert_stress("столица", 1);
     d.insert_stress("столицы", 1);
     d.insert_stress("столице", 1);
+    d.load_typed_text(
+        DictKind::Stress,
+        include_str!("../dicts/ru_stress_overlay.tsv"),
+        "builtin:ru_stress_overlay.tsv",
+    )
+    .expect("builtin stress overlay");
     d.rebuild_stress_model();
     d
 }
@@ -1139,7 +1140,30 @@ fn is_cyrillic_letter(c: char) -> bool {
 
 fn normalize_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        // Keep initials distinct from prepositions and dotted abbreviations.
+        // The periods inside a person's name are not sentence boundaries.
+        if matches!(c, 'А'..='Я' | 'Ё')
+            && !text[..i].ends_with(char::is_alphabetic)
+            && matches!(chars.peek(), Some((_, '.')))
+        {
+            let after = text[i + c.len_utf8() + 1..].trim_start();
+            let label = text[..i]
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|s| is_letter_label(&s.to_lowercase()));
+            if !label && after.starts_with(|n| matches!(n, 'А'..='Я' | 'Ё')) {
+                out.push(c);
+                out.push(' ');
+                chars.next();
+                continue;
+            }
+            if after.is_empty() && text[..i].trim_end().ends_with('.') {
+                out.push(c);
+                continue;
+            }
+        }
         if c.is_ascii_alphabetic() {
             out.push(c);
         } else if c == '’' {
@@ -2192,6 +2216,7 @@ fn stress_of_word_ctx(
 /// `-` default; the caller falls back to the stress dictionary.
 fn resolve_homograph_stress(
     word: &str,
+    previous_word: Option<&str>,
     prev: Option<&str>,
     next: Option<&str>,
     dict: &Dictionary,
@@ -2207,10 +2232,14 @@ fn resolve_homograph_stress(
             }
             continue;
         }
-        let prev_ok = rule
-            .prev
-            .as_deref()
-            .map_or(true, |p| prev.map_or(false, |w| same(p, w)));
+        let prev_ok = rule.prev.as_deref().map_or(true, |p| {
+            if let Some((first, second)) = p.split_once(' ') {
+                previous_word.is_some_and(|w| same(first, w))
+                    && prev.is_some_and(|w| same(second, w))
+            } else {
+                prev.is_some_and(|w| same(p, w))
+            }
+        });
         let next_ok = rule
             .next
             .as_deref()
@@ -2441,6 +2470,7 @@ pub fn apply_voicing_raw(phones: &mut Vec<String>) {
 fn word_to_phones_ctx(
     word: &str,
     dict: &Dictionary,
+    previous_word: Option<&str>,
     prev: Option<&str>,
     next: Option<&str>,
 ) -> Vec<(String, bool)> {
@@ -2580,7 +2610,8 @@ fn word_to_phones_ctx(
         }
         return phones;
     }
-    let homograph = marked_stress.or_else(|| resolve_homograph_stress(&lw, prev, next, dict));
+    let homograph =
+        marked_stress.or_else(|| resolve_homograph_stress(&lw, previous_word, prev, next, dict));
     let stress = stress_of_word_ctx(&lw, dict, homograph).unwrap_or(0);
     let mut w: String = lw.clone();
     let exc: [&str; 7] = [
@@ -2934,10 +2965,10 @@ fn expand_abbreviations(text: &str, dict: &Dictionary) -> String {
         let prev_char = text[..i].chars().next_back();
         let boundary_before = match prev_char {
             None => true,
-            Some(c) => !c.is_alphanumeric(),
+            Some(c) => !c.is_alphabetic(),
         };
         let mut matched: Option<(usize, &str, &str)> = None;
-        if boundary_before {
+        if boundary_before && !text[i..].starts_with(|c: char| c.is_ascii_digit()) {
             for (key, expansion) in &keys {
                 if key.is_empty()
                     || !text
@@ -2947,18 +2978,77 @@ fn expand_abbreviations(text: &str, dict: &Dictionary) -> String {
                     continue;
                 }
                 let end = i + key.len();
+                // Avoid interpreting initials as address or time units.
+                if (*key == "д."
+                    && *expansion == "дом"
+                    && !text[end..]
+                        .trim_start()
+                        .starts_with(|c: char| c.is_ascii_digit()))
+                    || (*key == "ч."
+                        && *expansion == "часов"
+                        && !text[..i].trim_end().ends_with(|c: char| c.is_ascii_digit()))
+                {
+                    continue;
+                }
                 let boundary_after = match text[end..].chars().next() {
                     None => true,
                     Some(c) => !c.is_alphanumeric(),
                 };
-                if boundary_after {
+                if boundary_after
+                    && (!prev_char.is_some_and(|c| c.is_ascii_digit())
+                        || dict.numbers.contains_key(*expansion))
+                {
+                    let expansion = if *key == "см."
+                        && *expansion == "смотри"
+                        && text[..i].trim_end().ends_with(|c: char| c.is_ascii_digit())
+                    {
+                        "сантиметров"
+                    } else {
+                        expansion
+                    };
                     matched = Some((end, expansion, key));
                     break;
                 }
             }
         }
         if let Some((end, expansion, key)) = matched {
-            out.push_str(expansion);
+            let before = text[..i].trim_end();
+            let after = text[end..].trim_start();
+            let name = if expansion == "год"
+                && key == "г."
+                && after.starts_with(is_cyrillic_letter)
+                && !before.ends_with(|c: char| c.is_ascii_digit())
+            {
+                "город"
+            } else if expansion == "год"
+                && key == "г."
+                && before
+                    .split_whitespace()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|p| matches!(p, "в" | "во"))
+                && before.ends_with(|c: char| c.is_ascii_digit())
+            {
+                "году"
+            } else if let Some(forms) = dict.numbers.get(expansion) {
+                let prefix = before.trim_end_matches(|c: char| c.is_ascii_digit());
+                let digits = &before[prefix.len()..];
+                let index = if prefix.ends_with([',', '.'])
+                    && prefix[..prefix.len() - 1].ends_with(|c: char| c.is_ascii_digit())
+                {
+                    1
+                } else {
+                    let tail = &digits[digits.len().saturating_sub(2)..];
+                    tail.parse().map(plural_form_index).unwrap_or(2)
+                };
+                forms.get(index).map(String::as_str).unwrap_or(expansion)
+            } else {
+                expansion
+            };
+            if prev_char.is_some_and(|c| c.is_ascii_digit()) {
+                out.push(' ');
+            }
+            out.push_str(name);
             if key.ends_with('.') && text[end..].trim().is_empty() {
                 out.push('.');
             }
@@ -3010,6 +3100,25 @@ fn tok_surface(kind: &TokKind) -> Option<String> {
         TokKind::Number { value, .. } => Some(value.to_string()),
         _ => None,
     }
+}
+
+fn is_letter_label(s: &str) -> bool {
+    matches!(
+        s,
+        "буква"
+            | "букву"
+            | "буквы"
+            | "буквой"
+            | "клавиша"
+            | "клавишу"
+            | "клавиши"
+            | "символ"
+            | "пункт"
+            | "пункта"
+            | "вариант"
+            | "нажми"
+            | "нажмите"
+    )
 }
 
 fn parse_numeric_at(
@@ -3277,6 +3386,65 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 .iter()
                 .any(|t| matches!(&t.kind, TokKind::Word(w) if w.chars().any(is_cyrillic_letter)));
         let ntok = tokens.len();
+        // A series of letters has to be identified before voicing
+        // assimilation: a final "в" in a list should sound like "вэ".
+        // Keep ordinary sequences of function words ("и в", "а я") intact.
+        let mut spelled = vec![false; ntok];
+        let mut start = 0;
+        while start < ntok {
+            if matches!(&tokens[start].kind, TokKind::Word(w) if w.starts_with(|c| matches!(c, 'А'..='Я' | 'Ё')))
+            {
+                spelled[start] = true;
+                start += 1;
+                continue;
+            }
+            let mut end = start;
+            let mut has_letter_name = false;
+            let mut comma_separated = false;
+            while let Some(Tok {
+                kind: TokKind::Word(w),
+                pause_after,
+            }) = tokens.get(end)
+            {
+                if w.chars().count() != 1 || !w.starts_with(is_cyrillic_letter) {
+                    break;
+                }
+                has_letter_name |= !matches!(
+                    w.as_str(),
+                    "а" | "б" | "в" | "ж" | "и" | "к" | "о" | "с" | "у" | "я"
+                );
+                end += 1;
+                comma_separated |= *pause_after > 0 && tokens.get(end).is_some_and(|t|
+                    matches!(&t.kind, TokKind::Word(w) if w.chars().count() == 1 && w.starts_with(is_cyrillic_letter)));
+                if *pause_after > 140 {
+                    break;
+                }
+            }
+            if end > start {
+                let named = start > 0
+                    && matches!(&tokens[start-1].kind, TokKind::Word(w) if is_letter_label(w));
+                let enumerated = end - start >= 2
+                    && tokens[start..end]
+                        .iter()
+                        .any(|t| matches!(&t.kind, TokKind::Word(w) if w == "б"));
+                if named
+                    || has_letter_name
+                    || ntok == 1
+                    || enumerated
+                    || (comma_separated && end - start >= 2)
+                {
+                    spelled[start..end].fill(true);
+                    if named && end - start >= 3 {
+                        for k in start + 1..end - 1 {
+                            if matches!(&tokens[k].kind, TokKind::Word(w) if w == "и") {
+                                spelled[k] = false;
+                            }
+                        }
+                    }
+                }
+            }
+            start = end.max(start + 1);
+        }
         for idx in 0..ntok {
             let kind = tokens[idx].kind.clone();
             let pause = tokens[idx].pause_after;
@@ -3301,6 +3469,30 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
             let mut expanded: Vec<String> = Vec::new();
             let mut field_boundaries = Vec::new();
             match kind {
+                TokKind::Word(w) if spelled[idx] => {
+                    let c = w.to_lowercase().chars().next().unwrap();
+                    if let Some(phones) = crate::characters::letter_phones(c) {
+                        for (i, sym) in phones.chars().enumerate() {
+                            items.push(TargetItem::Phone(TargetPhone {
+                                sym: sym.to_string(),
+                                words_after: i + 1 == phones.len(),
+                            }));
+                            features.push(PhoneFeatures {
+                                spelled: Some(c),
+                                stressed: crate::selector::is_stressed_vowel_raw(sym),
+                                english: false,
+                            });
+                        }
+                    } else if c == 'ы' {
+                        expanded.push(w);
+                    } else {
+                        expanded.extend(
+                            crate::characters::character_name(c)
+                                .split_whitespace()
+                                .map(str::to_owned),
+                        );
+                    }
+                }
                 TokKind::Word(w) => expanded.push(w),
                 TokKind::Measure(symbol) => {
                     let value = match idx.checked_sub(1).map(|p| &tokens[p].kind) {
@@ -3413,11 +3605,12 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     }
                 }
                 TokKind::Clock { h, m, s }
-                    if s.is_some() || matches!(prev_word.as_deref(), Some("в" | "во")) =>
+                    if s.is_some()
+                        || matches!(prev_word.as_deref(), Some("в" | "во" | "сейчас")) =>
                 {
                     expanded.extend(number_to_words(dict, h as u64, None, false));
                     for field in std::iter::once(m).chain(s) {
-                        if s.is_some() || field == 0 {
+                        if s.is_some() || field < 10 {
                             field_boundaries.push(expanded.len());
                         }
                         if field < 10 {
@@ -3469,18 +3662,18 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 let english_key = w.to_ascii_lowercase();
                 let spell_abbreviation = w.len() > 1
                     && w.bytes().all(|b| b.is_ascii_alphabetic())
-                    && (english_key == "ctrl"
-                        || (english_key == "pdf" && w == "PDF" && !english_only)
-                        || (english_key == "org" && prev_surface.as_deref() == Some("точка"))
-                        || (!dict.words.contains_key(&english_key)
-                            && (w.bytes().all(|b| b.is_ascii_uppercase())
-                                || !english_key.bytes().any(|b| {
-                                    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
-                                }))));
+                    && !dict
+                        .words
+                        .get(&english_key)
+                        .is_some_and(|entry| entry.phones.is_some())
+                    && (w.bytes().all(|b| b.is_ascii_uppercase())
+                        || !english_key
+                            .bytes()
+                            .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')));
                 if spell_abbreviation {
                     for (letter_index, letter) in w.chars().enumerate() {
                         if letter_index > 0 && prev_surface.as_deref() != Some("точка") {
-                            items.push(TargetItem::PauseMs(140));
+                            items.push(TargetItem::PauseMs(260));
                             features.push(PhoneFeatures::default());
                         }
                         let name = crate::english::letter_name(letter);
@@ -3493,12 +3686,9 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                             features.push(PhoneFeatures {
                                 english: true,
                                 stressed: crate::selector::is_stressed_vowel_raw(sym),
+                                spelled: Some(letter.to_ascii_lowercase()),
                             });
                         }
-                    }
-                    if next_surface.as_deref() == Some("плюс") {
-                        items.push(TargetItem::PauseMs(140));
-                        features.push(PhoneFeatures::default());
                     }
                     continue;
                 }
@@ -3520,7 +3710,18 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 } else {
                     next_surface.as_deref()
                 };
-                let ph = word_to_phones_ctx(&w, dict, prev, next);
+                let previous_word = if idx >= 2
+                    && tokens[idx - 2].pause_after == 0
+                    && tokens[idx - 1].pause_after == 0
+                {
+                    match &tokens[idx - 2].kind {
+                        TokKind::Word(w) => Some(w.as_str()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let ph = word_to_phones_ctx(&w, dict, previous_word, prev, next);
                 let latin = w.bytes().any(|b| b.is_ascii_alphabetic());
                 let n = ph.len();
                 for (pi, (sym, stressed)) in ph.into_iter().enumerate() {
@@ -3532,6 +3733,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     features.push(PhoneFeatures {
                         english: latin,
                         stressed,
+                        spelled: None,
                     });
                 }
             }
@@ -3603,6 +3805,14 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 pause_after: 0,
             });
             i = next;
+            continue;
+        }
+        if matches!(c, 'А'..='Я' | 'Ё') {
+            tokens.push(Tok {
+                kind: TokKind::Word(c.to_string()),
+                pause_after: 0,
+            });
+            i += c.len_utf8();
             continue;
         }
         if is_cyrillic_letter(c) || c.is_ascii_alphabetic() {

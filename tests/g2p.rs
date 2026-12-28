@@ -208,6 +208,72 @@ fn character_names_and_spell_mode() {
 }
 
 #[test]
+fn abbreviated_quantities_agree_with_their_numbers() {
+    for (short, full) in [
+        ("1 руб.", "один рубль"),
+        ("22 руб.", "двадцать два рубля"),
+        ("11 руб.", "одиннадцать рублей"),
+        ("21 коп.", "двадцать одна копейка"),
+        ("2 коп.", "две копейки"),
+        ("5кг", "пять килограммов"),
+        ("5 см.", "пять сантиметров"),
+        ("см. рисунок", "смотри рисунок"),
+        ("1,5 км", "1,5 километра"),
+        ("21 МБ", "двадцать один мегабайт"),
+        ("2 км/ч", "два километра в час"),
+        ("1 ч. 2 мин.", "один час две минуты"),
+        ("г. Москва, д. 5", "город Москва, дом пять"),
+        ("Сейчас 18:07", "сейчас восемнадцать, ноль семь"),
+    ] {
+        assert_eq!(raw_lines(short), raw_lines(full), "{short}");
+    }
+}
+
+#[test]
+fn cyrillic_letter_lists_initials_and_prepositions() {
+    assert_eq!(raw_one("А Б В"), "#?abEvE#");
+    assert_eq!(raw_one("А, Б, В"), "#?a#|#bE#|#vE#");
+    assert!(raw_one("буква Б").ends_with("bE#"));
+    assert!(raw_one("В Москве").starts_with("#vm"));
+    assert_eq!(raw_lines("Г. П. Петров").len(), 1);
+    assert!(raw_one("Г. П. Петров").starts_with("#gEpE"));
+    assert!(raw_one("с Д. Ивановым").starts_with("#zdE"));
+    assert!(raw_one("Иванов И. И.").ends_with("?i?i#"));
+    assert_eq!(raw_lines("Пункт Б. Затем пункт В.").len(), 2);
+    assert!(raw_one("Нажмите А и В").ends_with("vE#"));
+}
+
+#[test]
+fn two_word_homograph_context_respects_explicit_stress() {
+    assert_eq!(raw_one("вошёл в замок"), raw_one("вошёл в за́мок"));
+    assert_eq!(raw_one("вставил в замок"), raw_one("вставил в замо́к"));
+    assert_ne!(raw_one("вошёл в замок"), raw_one("вошёл в замо́к"));
+}
+
+#[test]
+fn spelling_breaks_and_dictionary_pronunciations() {
+    let mut dict = g2p::builtin_dictionary();
+    for text in ["PDF", "pdf", "Открыть PDF"] {
+        let segments = g2p::text_to_segments(text, &dict);
+        let pauses: Vec<_> = segments
+            .iter()
+            .flat_map(|seg| &seg.items)
+            .filter_map(|t| match t {
+                TargetItem::PauseMs(ms) => Some(*ms),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pauses, [260, 260], "{text}");
+    }
+    assert_eq!(raw_one("МГУ"), "#?EmgE?u#");
+    dict.insert_phones("pdf", &["p", "a", "f"]);
+    assert!(!g2p::text_to_segments("PDF", &dict)[0]
+        .items
+        .iter()
+        .any(|t| matches!(t, TargetItem::PauseMs(_))));
+}
+
+#[test]
 fn technical_names_and_numbers_stay_in_one_phrase() {
     assert_eq!(raw_lines("C:\\Users\\Public"), raw_lines("C: Users Public"));
     let filename = raw_lines("test-v2.zip");

@@ -103,10 +103,10 @@ button	b a t E n
 menu	m E n j u
 list	L i s t
 select	s E l E k t
-selected	s E l E k T i d
+selected	C i l E k T i d
 search	C o r Q
 save	s E j v
-cancel	k E n s @ l
+cancel	k E n s E l
 exit	E g z i t
 start	s t a r t
 stop	s t o p
@@ -127,13 +127,13 @@ message	m E C i Q
 error	E r @ r
 warning	v o r n $ n g
 information	i n f @ r m e j S @ n
-computer	k @ m P j u t @ r
+computer	k E m p j u t E r
 internet	i n t E r n E t
 website	v E b s a j t
 browser	b r a u z E r
-update	a p d e j t
+update	a b d E j t
 install	i n s t o l
-application	E p L $ k e j S @ n
+application	E p L i k E j S E n
 app	E p
 notification	n o u T i F i k E j S E n
 success	s @ k s E s
@@ -189,12 +189,10 @@ november	n o u v E m b @ r
 december	D $ s E m b @ r
 usb	j u E s B i
 ok	o u K e j
-pdf	P i D i E f
 wifi	v a j f a j
 wi-fi	v a j f a j
 wi	v a j
 fi	f a j
-sms	E s E m E s
 cpu	C i P i j u
 don't	d o u n t
 can't	k E n t
@@ -234,7 +232,7 @@ nasa	n E s @
 nato	n e j t o u
 unesco	j u n E s k o u
 privacy	p r a j v @ C i
-security	s $ K j u R $ T i
+security	C i k j u R i T i
 sign	s a j n
 keys	K i z
 key	K i
@@ -245,7 +243,7 @@ ready	r E D i
 report	R $ p o r t
 support	s @ p o r t
 site	s a j t
-system	s i s T @ m
+system	C i s T e m
 public	p a b L $ k
 documents	d o k j u m @ n t s
 users	j u z @ r z
@@ -263,15 +261,15 @@ successfully	s a k s E s f u L i
 check	Q e k
 connection	k E n E k S E n
 current	k o r E n t
-waiting	v e j t $ n g
+waiting	v E j T i n k
 train	t r e j n
 bar	b a r
 latest	l E j t E s t
 news	n j u z
-microsoft	m a j k r o u s o f t
+microsoft	m a j k r @ s o f t
 word	v o r d
 as	E z
-bluetooth	b l u T u s
+bluetooth	b l u t u s
 change	Q e j n Q
 openings	o u p @ n $ n g z
 downloads	d a u n l o u d z
@@ -283,7 +281,7 @@ left	L E f t
 right	r a j t
 arrow	E r o u
 item	a j t @ m
-connected	k @ n E k T $ d
+connected	k E n E k T i d
 zoom	z u m
 join	d Z o j n
 meeting	M i T $ n g
@@ -328,7 +326,7 @@ resume	R $ z J m
 end	E n d
 back	b E k
 field	F i l d
-messages	m E C i d Z E z
+messages	m E C i d Z y s
 deleted	D $ L i T $ d
 copy	k o P i
 paste	p e j s t
@@ -337,7 +335,7 @@ updated	@ p d e j T $ d
 click	k L i k
 loading	l o u D $ n g
 loaded	l o u D $ d
-continue	k @ n T i N j u
+continue	k E n T i n j u
 network	N E t v @ r k
 options	o p S @ n z
 desktop	d E s k t o p
@@ -354,7 +352,7 @@ pronunciation	p r @ n a n C i e j S @ n
 letter	L E t @ r
 letters	L E t @ r z
 user	j u z @ r
-applications	E p L $ K e j S @ n z
+applications	E p L i k E j S E n s
 program	p r o u g r E m
 device	D $ v a j s
 devices	D $ v a j s $ z
@@ -377,7 +375,7 @@ downloading	d a u n l o u D $ n g
 speaking	s P i K $ n g
 speaker	s P i k @ r
 speakers	s P i k @ r z
-microphone	m a j k r @ f o u n
+microphone	m a j k r E f o u n
 default	D $ f o l t
 send	s E n d
 sent	s E n t
@@ -404,7 +402,7 @@ filter	F i l t @ r
 status	s t e j t @ s
 progress	p r o u g r E s
 complete	k @ m P L i t
-completed	k @ m P L i T $ d
+completed	k E m p L i T i d
 special	s P E S @ l
 correctly	k @ r E k t L i
 music	M j u z $ k
@@ -424,7 +422,7 @@ sentence	s E n t @ n s
 sentences	s E n t @ n s $ z
 words	v o r d z
 unavailable	@ n @ v e j l @ b @ l
-different	D i f @ r @ n t
+different	D i f r E n t
 hotkey	x o t K i
 setting	s E T i n
 double	d a b @ l
@@ -456,7 +454,7 @@ visited	V i z $ T $ d
 clickable	k L i k @ b @ l
 heading	x E D $ n g
 level	L E v @ l
-page	p e j d Z
+page	p E j Q
 pages	p e j d Z $ z
 slide	s l a j d
 table	t e j b @ l
@@ -475,7 +473,7 @@ notified	N o u T $ f a j d
 toolbar	t u l b a r
 navigation	N E V $ g e j S @ n
 panel	p E n @ l
-unread	@ n R E d
+unread	a n R i d
 private	p r a j v $ t
 option	o p S @ n
 configuration	k @ n F i g j u R e j S @ n
@@ -502,3 +500,41 @@ readers	R i d @ r z
 pressed	p r E s t
 running	r a N i n k
 starting	s t o r T i n k
+battery	b E t E R i
+almost	o l m o u s t
+empty	E m p T i
+home	x o u m
+calendar	k E L i n d E r
+view	v j u
+display	D i s p l E j
+choose	Q u s
+something	s a m s y N
+all	o l
+want	v a n t
+wait	v E j t
+finish	F i N i S
+finished	F i N i S t
+zip	w i p
+esc	E s k
+api	E j P i a j
+url	j u o r E l
+ram	r E m
+cd	C i D i
+ai	E j a j
+sql	E s k j u E l
+linux	L i n u k s
+chrome	k r o u m
+google	g u g E l
+youtube	j u t u b
+telegram	t E l E g r E m
+whatsapp	v o t s E p
+voiceover	v o j s o u v E r
+talkback	t o k b E k
+org	o r g
+gpu	d Z y P i j u
+hdmi	E j Q D i E m a j
+jpeg	d Z E j p E g
+json	d Z E j s @ n
+jpg	d Z E j P i d Z y
+exe	E k s E
+nvda	E n V i D i E j
