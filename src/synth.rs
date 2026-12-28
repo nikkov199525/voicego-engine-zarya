@@ -860,13 +860,13 @@ impl SynthEngine {
             sc.group_shape.clear();
             sc.group_shape.extend_from_slice(&sc.group);
         } else {
-            let pitch_mul = params.pitch
-                * style.pitch_multiplier()
-                * if ph.character_contour.is_some() {
-                    0.94
-                } else {
-                    1.0
-                };
+            let character_pitch = match (ph.character_contour, ph.chars.as_slice()) {
+                (Some(_), ['i'] | ['C', 'i']) => 1.05,
+                (Some(_), ['E', 'n'] | ['j', 'U'] | ['a', 'j']) => 0.99,
+                (Some(_), _) => 0.94,
+                (None, _) => 1.0,
+            };
+            let pitch_mul = params.pitch * style.pitch_multiplier() * character_pitch;
             psola::apply_pitch_contour_abs_into(
                 &sc.group,
                 sr,
@@ -1288,7 +1288,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
         Some('ю' | 'u') => 0.68,
         Some('ж' | 'щ' | 'v' | 'r' | 'y' | '0') => 0.79,
         Some('ч') => 1.12,
-        Some('а' | 'о' | 'у' | 'э' | 'к' | 'т' | '5') => 1.0,
+        Some('а' | 'о' | 'у' | 'э' | 'к' | 'т' | 'и' | 'e' | '5') => 1.0,
         Some('p' | 'q' | '3' | '4' | '6' | '9') => 0.96,
         Some('£') => 0.8,
         Some('!' | '%' | '&' | '=' | '\\' | ',' | '\'' | '/' | '<' | '>' | '|') => 0.94,

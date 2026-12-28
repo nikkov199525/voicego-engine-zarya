@@ -2436,7 +2436,7 @@ fn word_to_phones_ctx(
         "сегодня" => Some("C$vodN$"),
         "пожалуйста" => Some("p^ZalJst@"),
         "россии" => Some("r^Ci"),
-        "и" => Some("$"),
+        "и" if marked_stress.is_none() => Some("$"),
         _ => None,
     };
     if let Some(s) = fixed_opt {
