@@ -229,7 +229,7 @@ impl VoicePack {
             )));
         }
         let presets = PresetTable::load_pack(dir).map_err(SynthError::Synth)?;
-        let output_gain = output_gain.unwrap_or(if name == "sonya" { 1.904 } else { 1.0 });
+        let output_gain = output_gain.unwrap_or(if name == "sonya" { 1.65 } else { 1.0 });
         let character_gain = character_gain.unwrap_or(if name == "sonya" { 1.16 } else { 1.0 });
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -770,6 +770,9 @@ impl SynthEngine {
                         &mut sc.join,
                     );
                     previous_end = Some(start + u.rec_dur(cid));
+                } else if cur == b'?' {
+                    // Some older voice packs omit the optional vowel-onset
+                    // unit. The following vowel still has its own context.
                 } else {
                     return Err(SynthError::Synth(format!(
                         "voice pack has no unit for phone {:?}",
@@ -783,15 +786,24 @@ impl SynthEngine {
                     ph.ends[pi - 1]
                 };
                 let word_end = ph.ends.get(pi).copied().unwrap_or(false);
-                let tgt = selector::target_ticks_ctx(
+                let mut tgt = selector::target_ticks_ctx(
                     cur as char,
                     left as char,
                     right as char,
                     word_start,
                     word_end,
                 );
+                if selector::is_vowel_raw(cur as char)
+                    && selector::is_stressed_vowel_raw(cur as char)
+                    && !ph.stress[pi]
+                {
+                    tgt *= 0.84;
+                }
+                if !selector::is_vowel_raw(cur as char) && (cur == left || cur == right) {
+                    tgt *= 0.68;
+                }
                 sc.sel.preferred_start = previous_end;
-                if let Some(choice) = selector::select_half_pair(
+                let alternatives = selector::half_candidates(
                     u,
                     &sc.left_ids,
                     &sc.right_ids,
@@ -799,8 +811,40 @@ impl SynthEngine {
                     0.06,
                     0.55,
                     0.04,
+                    6,
                     &mut sc.sel,
-                ) {
+                );
+                let mut selected = None;
+                let voiced_join =
+                    selector::is_voiced_raw(left as char) && selector::is_voiced_raw(cur as char);
+                let tail = psola::EdgeFeatures::from_pcm(&phrase, sr, false);
+                for candidate in alternatives {
+                    if let Some(c) = cancel {
+                        if c.load(Ordering::Relaxed) {
+                            sc.group = phrase;
+                            return Err(SynthError::Cancelled);
+                        }
+                    }
+                    let choice = candidate.choice;
+                    let mut cost = candidate.cost;
+                    self.pack
+                        .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+                    if voiced_join && previous_end != Some(u.rec_start(choice.cid_l)) {
+                        let head = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, true);
+                        cost += 0.10 * tail.distance(head);
+                    }
+                    if !choice.paired {
+                        let left_edge = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, false);
+                        self.pack
+                            .fill_unit(choice.cid_r, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+                        let right_edge = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, true);
+                        cost += 0.18 * left_edge.distance(right_edge);
+                    }
+                    if selected.as_ref().map_or(true, |(best, _)| cost < *best) {
+                        selected = Some((cost, choice));
+                    }
+                }
+                if let Some((_, choice)) = selected {
                     self.pack
                         .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
                     let start = u.rec_start(choice.cid_l);
@@ -817,7 +861,7 @@ impl SynthEngine {
                     previous_end = Some(u.rec_start(choice.cid_r) + choice.dur_r);
                 }
             }
-            let stressed = selector::is_stressed_vowel_raw(cur as char);
+            let stressed = ph.stress[pi];
             spans.push(PhoneSpan {
                 start,
                 end: phrase.len(),
@@ -860,13 +904,7 @@ impl SynthEngine {
             sc.group_shape.clear();
             sc.group_shape.extend_from_slice(&sc.group);
         } else {
-            let character_pitch = match (ph.character_contour, ph.chars.as_slice()) {
-                (Some(_), ['i'] | ['C', 'i']) => 1.05,
-                (Some(_), ['E', 'n'] | ['j', 'U'] | ['a', 'j']) => 0.99,
-                (Some(_), _) => 0.94,
-                (None, _) => 1.0,
-            };
-            let pitch_mul = params.pitch * style.pitch_multiplier() * character_pitch;
+            let pitch_mul = params.pitch * style.pitch_multiplier();
             psola::apply_pitch_contour_abs_into(
                 &sc.group,
                 sr,
@@ -906,22 +944,24 @@ impl SynthEngine {
                 / sc.group_shape.len().max(1) as f64)
                 .sqrt() as f32;
             let target = match kind {
-                CharacterContour::OpenLetter => 9000.0,
-                CharacterContour::Digit => 7800.0,
-                CharacterContour::Other => 7600.0,
+                CharacterContour::OpenLetter | CharacterContour::HighLetter => 10500.0,
+                CharacterContour::LowLetter => 7000.0,
+                CharacterContour::Digit | CharacterContour::RisingDigit => 8500.0,
+                CharacterContour::Other => 7000.0,
             };
             let nominal = self.pack.output_gain * self.pack.character_gain;
             let correction = (target / (rms * nominal).max(1.0))
-                .powf(0.8)
-                .clamp(0.65, 2.0);
+                .powf(0.90)
+                .clamp(0.65, 2.8);
             self.pack.character_gain * correction
         } else {
             1.0
         };
-        style::apply_output(
+        style::apply_output_at_rate(
             &mut sc.group_shape,
             params.volume * self.pack.output_gain * character_gain,
             params.tone,
+            sr,
         );
         psola::smooth_impulses(&mut sc.group_shape);
         psola::fade_edges(
@@ -1007,6 +1047,7 @@ impl SynthEngine {
 struct Phrase {
     chars: Vec<char>,
     ends: Vec<bool>,
+    stress: Vec<bool>,
     pause_ms: Option<u32>,
     is_seg_end: bool,
     question: bool,
@@ -1024,7 +1065,10 @@ struct Phrase {
 #[derive(Clone, Copy, Debug)]
 enum CharacterContour {
     OpenLetter,
+    HighLetter,
+    LowLetter,
     Digit,
+    RisingDigit,
     Other,
 }
 
@@ -1191,12 +1235,40 @@ fn pitch_target(
         points[lo] * (1.0 - frac) + points[hi] * frac
     }
     let shape = if let Some(kind) = ph.character_contour {
+        let letter_pos = if matches!(
+            kind,
+            CharacterContour::OpenLetter
+                | CharacterContour::HighLetter
+                | CharacterContour::LowLetter
+        ) {
+            let first = ph.chars.iter().position(|&c| selector::is_voiced_raw(c));
+            let last = ph.chars.iter().rposition(|&c| selector::is_voiced_raw(c));
+            match (first, last) {
+                (Some(first), Some(last)) => {
+                    let start = spans[first].start as f64;
+                    let end = spans[last].end as f64;
+                    ((sample - start) / (end - start).max(1.0)).clamp(0.0, 1.0) as f32
+                }
+                _ => pos,
+            }
+        } else {
+            pos
+        };
         match kind {
             CharacterContour::OpenLetter => {
-                contour([0.89, 0.92, 0.94, 0.97, 1.02, 1.09, 1.20, 1.27], pos)
+                contour([0.88, 0.90, 0.91, 0.94, 1.02, 1.10, 1.21, 1.29], letter_pos)
+            }
+            CharacterContour::HighLetter => {
+                contour([0.99, 1.00, 1.02, 1.06, 1.10, 1.17, 1.25, 1.33], letter_pos)
+            }
+            CharacterContour::LowLetter => {
+                contour([0.89, 0.87, 0.84, 0.81, 0.79, 0.77, 0.76, 0.77], letter_pos)
             }
             CharacterContour::Digit => {
-                contour([1.10, 1.08, 1.04, 1.02, 1.01, 0.98, 0.96, 0.92], pos)
+                contour([1.11, 1.07, 1.03, 1.01, 0.98, 0.96, 0.94, 0.92], pos)
+            }
+            CharacterContour::RisingDigit => {
+                contour([0.88, 0.92, 0.96, 0.98, 0.99, 1.04, 1.08, 1.10], pos)
             }
             CharacterContour::Other => {
                 contour([1.13, 1.12, 1.06, 1.02, 0.98, 0.92, 0.85, 0.80], pos)
@@ -1256,35 +1328,26 @@ fn pitch_target(
     (base_f0 * (shape + bump) * pitch_mul).clamp(60.0, 500.0)
 }
 
-fn single_symbol(text: &str) -> Option<char> {
-    let mut symbols = text
-        .chars()
-        .filter(|&c| !matches!(c, '\u{fe0e}' | '\u{fe0f}'));
-    let first = symbols.next()?;
-    symbols.next().is_none().then_some(first)
-}
-
 fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
-    let symbol = single_symbol(text).and_then(|c| c.to_lowercase().next());
+    let symbol = crate::characters::isolated_symbol(text).and_then(|c| c.to_lowercase().next());
     let character_contour = symbol.map(|c| match c {
+        '2' | '8' | '9' => CharacterContour::RisingDigit,
         '0'..='9' => CharacterContour::Digit,
-        'a'..='v'
-        | 'x'
-        | 'y'
-        | 'а'..='и'
-        | 'к'
-        | 'м'..='с'
-        | 'у'..='ц'
-        | 'ш'
-        | 'щ'
-        | 'э'
-        | 'ю'
-        | 'ё' => CharacterContour::OpenLetter,
+        'л' | 'ч' | 'я' | 'т' => CharacterContour::LowLetter,
+        'и' | 'у' | 'ф' | 'э' | 'b' | 'c' | 'd' | 'e' | 'f' | 'p' | 'q' | 't' | 'v' | 'x' => {
+            CharacterContour::HighLetter
+        }
+        'a'..='u' | 'y' | 'а'..='и' | 'к' | 'м'..='с' | 'х' | 'ц' | 'ш' | 'щ' | 'ю' | 'ё' => {
+            CharacterContour::OpenLetter
+        }
         _ => CharacterContour::Other,
     });
     // Isolated letter names differ in how long the final vowel is held.
     let articulation = match symbol {
-        Some('ы') => 0.60,
+        Some('ы') => 0.90,
+        Some('л') => 1.02,
+        Some('н' | 'n' | 'п') => 0.95,
+        Some('(' | ')' | '[' | ']' | '{' | '}') => 0.94,
         Some('ю' | 'u') => 0.68,
         Some('ж' | 'щ' | 'v' | 'r' | 'y' | '0') => 0.79,
         Some('ч') => 1.12,
@@ -1292,7 +1355,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
         Some('p' | 'q' | '3' | '4' | '6' | '9') => 0.96,
         Some('£') => 0.8,
         Some('!' | '%' | '&' | '=' | '\\' | ',' | '\'' | '/' | '<' | '>' | '|') => 0.94,
-        Some('(' | ')' | '[' | ']' | '{' | '}' | '@' | '?' | '#') => 1.09,
+        Some('@' | '?' | '#') => 1.09,
         Some(c) if c.is_ascii_alphanumeric() || matches!(c, 'а'..='я' | 'ё') => 0.88,
         _ => 1.0,
     };
@@ -1300,18 +1363,19 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
     let mut phrases: Vec<Phrase> = Vec::new();
     for plan in &segs {
         let seg = &plan.segment;
-        let mut frags: Vec<(Vec<char>, Vec<bool>, Vec<bool>, Option<u32>)> = Vec::new();
+        let mut frags: Vec<(Vec<char>, Vec<bool>, Vec<g2p::PhoneFeatures>, Option<u32>)> =
+            Vec::new();
         let mut cur_chars: Vec<char> = Vec::new();
         let mut cur_ends: Vec<bool> = Vec::new();
-        let mut cur_english: Vec<bool> = Vec::new();
-        for (item, &english) in seg.items.iter().zip(&plan.english) {
+        let mut cur_features = Vec::new();
+        for (item, &features) in seg.items.iter().zip(&plan.features) {
             match item {
                 g2p::TargetItem::Phone(tp) => {
                     if tp.sym != "#" && !tp.sym.is_empty() {
                         if let Some(c) = tp.sym.chars().next() {
                             cur_chars.push(c);
                             cur_ends.push(tp.words_after);
-                            cur_english.push(english);
+                            cur_features.push(features);
                         }
                     }
                 }
@@ -1320,7 +1384,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                         frags.push((
                             std::mem::take(&mut cur_chars),
                             std::mem::take(&mut cur_ends),
-                            std::mem::take(&mut cur_english),
+                            std::mem::take(&mut cur_features),
                             Some(*ms),
                         ));
                     } else if let Some(last) = frags.last_mut() {
@@ -1330,25 +1394,26 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
             }
         }
         if !cur_chars.is_empty() {
-            frags.push((cur_chars, cur_ends, cur_english, None));
+            frags.push((cur_chars, cur_ends, cur_features, None));
         }
         if frags.is_empty() {
             continue;
         }
         let nf = frags.len();
         let segment_index = phrases.last().map_or(0, |p| p.seg + 1);
-        for (fi, (mut chars, ends, english, pause)) in frags.into_iter().enumerate() {
-            // Russian sandhi applies inside Russian runs. English lexical
-            // voiced endings are retained in English and mixed speech.
+        for (fi, (mut chars, ends, features, pause)) in frags.into_iter().enumerate() {
+            // Apply the voicing rules before splitting long phrases.
             let mut run_start = 0;
             while run_start < chars.len() {
-                let language = english[run_start];
+                let language = features[run_start].english;
                 let run_end = (run_start + 1..chars.len())
-                    .find(|&idx| english[idx] != language)
+                    .find(|&idx| features[idx].english != language)
                     .unwrap_or(chars.len());
-                if !language {
-                    g2p::apply_voicing_chars(&mut chars[run_start..run_end]);
-                }
+                g2p::apply_word_voicing(
+                    &mut chars[run_start..run_end],
+                    &ends[run_start..run_end],
+                    language,
+                );
                 run_start = run_end;
             }
             let mut start = 0;
@@ -1367,6 +1432,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                 phrases.push(Phrase {
                     chars: chars[start..end].to_vec(),
                     ends: ends[start..end].to_vec(),
+                    stress: features[start..end].iter().map(|f| f.stressed).collect(),
                     pause_ms: if at_boundary { pause } else { None },
                     is_seg_end: is_last,
                     question: seg.question && is_last,
@@ -1376,7 +1442,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                     left_context: if start > 0 { chars[start - 1] } else { '#' },
                     right_context: chars.get(end).copied().unwrap_or('#'),
                     starts_word: start == 0 || ends[start - 1],
-                    english_count: english[start..end].iter().filter(|&&e| e).count(),
+                    english_count: features[start..end].iter().filter(|f| f.english).count(),
                     character_contour,
                     articulation,
                 });

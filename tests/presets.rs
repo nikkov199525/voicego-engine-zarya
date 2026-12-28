@@ -219,7 +219,7 @@ fn presets_render_clean_deterministic_and_change_output() {
         let pcm = synth_with(&eng, TEXT, params.clone());
         assert!(pcm.len() > 40000, "{name}: too short");
         let p = peak(&pcm);
-        assert!(p > 1000 && p <= 32440, "{name}: peak {p}");
+        assert!(p > 1000 && p <= 24000, "{name}: peak {p}");
         if name == "neutral" {
             assert_eq!(pcm, neutral, "neutral preset differs from default");
         } else {
@@ -309,7 +309,11 @@ fn preset_controls_have_objective_effects() {
         return;
     };
     let sr = eng.sample_rate();
-    let base = SynthParams::default();
+    // Measure the filters below the threshold of the output peak controller.
+    let base = SynthParams {
+        volume: 0.4,
+        ..SynthParams::default()
+    };
     let neutral = synth_with(&eng, TEXT, base.clone());
     let neutral_low = band_db(&neutral, sr, 80.0, 250.0);
     let neutral_pres = band_db(&neutral, sr, 1800.0, 4200.0);
@@ -511,7 +515,7 @@ fn preset_controls_have_objective_effects() {
             },
         );
         let p = peak(&pcm);
-        assert!(p <= 32440, "{name}: peak {p}");
+        assert!(p <= 24000, "{name}: peak {p}");
     }
 }
 

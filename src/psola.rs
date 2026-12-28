@@ -28,7 +28,8 @@ pub struct PsolaScratch {
     periods: Vec<f32>,
     confs: Vec<f32>,
     centers: Vec<f32>,
-    proc: Vec<i16>,
+    proc: Vec<f32>,
+    marks: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -159,23 +160,26 @@ fn analyze_periods(x: &[i16], sr: u32, sc: &mut PsolaScratch) -> Track {
         }
         st += hop_y;
     }
-    // Fill unvoiced frames with nearest voiced period and smooth confidence.
+    // Interpolate across gaps. The confidence mask still bypasses unvoiced
+    // samples, but the epoch grid must not jump at the edge of a gap.
     let nf = sc.periods.len();
-    let mut last_voiced = default_period;
-    for i in 0..nf {
-        if sc.confs[i] > 0.30 {
-            last_voiced = sc.periods[i];
-        } else if last_voiced > 0.0 {
-            sc.periods[i] = last_voiced;
-        }
-    }
-    let mut next_voiced = last_voiced;
-    for i in (0..nf).rev() {
-        if sc.confs[i] > 0.30 {
-            next_voiced = sc.periods[i];
+    let mut previous = None;
+    for right in (0..nf).filter(|&i| sc.confs[i] > 0.30) {
+        let end = sc.periods[right];
+        if let Some(left) = previous {
+            let start = sc.periods[left];
+            for i in left + 1..right {
+                let t = (i - left) as f32 / (right - left) as f32;
+                sc.periods[i] = start + t * (end - start);
+            }
         } else {
-            sc.periods[i] = next_voiced;
+            sc.periods[..right].fill(end);
         }
+        previous = Some(right);
+    }
+    if let Some(left) = previous {
+        let end = sc.periods[left];
+        sc.periods[left + 1..].fill(end);
     }
     // Approximate smoothing of the period track (3-tap).
     if nf > 2 {
@@ -213,6 +217,45 @@ fn find_epoch(lp: &[f32], center: f32, period: f32, n: usize) -> usize {
     best as usize
 }
 
+/// Track the same point in successive source cycles. A narrow correlation
+/// search around the predicted epoch prevents a stronger secondary peak
+/// from moving the join to a different phase within a cycle.
+fn next_epoch(lp: &[f32], previous: usize, period: f32) -> usize {
+    let expected = previous + period.round() as usize;
+    let radius = (period * 0.22).round().max(2.0) as usize;
+    let half_window = (period * 0.30).round().max(4.0) as usize;
+    let first = expected.saturating_sub(radius).max(previous + 1);
+    let last = (expected + radius).min(lp.len() - 1);
+    if first > last {
+        return lp.len();
+    }
+    let mut best = expected.min(last);
+    let mut best_score = f32::NEG_INFINITY;
+    for candidate in first..=last {
+        let before = half_window.min(previous).min(candidate);
+        let after = half_window
+            .min(lp.len() - 1 - previous)
+            .min(lp.len() - 1 - candidate);
+        let mut dot = 0.0;
+        let mut a_sq = 0.0;
+        let mut b_sq = 0.0;
+        for i in (0..=before + after).step_by(2) {
+            let a = lp[previous - before + i];
+            let b = lp[candidate - before + i];
+            dot += a * b;
+            a_sq += a * a;
+            b_sq += b * b;
+        }
+        let score = dot / (a_sq * b_sq + 1.0).sqrt()
+            - 0.08 * candidate.abs_diff(expected) as f32 / radius as f32;
+        if score > best_score {
+            best_score = score;
+            best = candidate;
+        }
+    }
+    best
+}
+
 fn hann_weights(len: usize, out: &mut Vec<f32>) {
     out.clear();
     out.reserve(len);
@@ -229,15 +272,54 @@ fn hann_weights(len: usize, out: &mut Vec<f32>) {
 
 /// Estimate a single dominant period (samples) in a short waveform slice.
 pub fn estimate_period(slice: &[i16], sr: u32) -> f32 {
+    period_and_confidence(slice, sr).0
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EdgeFeatures {
+    level: f32,
+    roughness: f32,
+}
+
+impl EdgeFeatures {
+    pub(crate) fn from_pcm(pcm: &[i16], sr: u32, at_start: bool) -> Self {
+        let length = ((sr as usize * 7) / 1000).min(pcm.len());
+        let edge = if at_start {
+            &pcm[..length]
+        } else {
+            &pcm[pcm.len() - length..]
+        };
+        let mut energy = 0.0f32;
+        let mut difference_energy = 0.0f32;
+        for &sample in edge {
+            energy += f32::from(sample).powi(2);
+        }
+        for pair in edge.windows(2) {
+            difference_energy += (f32::from(pair[1]) - f32::from(pair[0])).powi(2);
+        }
+        Self {
+            level: (energy / length.max(1) as f32).sqrt().max(64.0),
+            roughness: (difference_energy / energy.max(1.0)).sqrt().max(0.02),
+        }
+    }
+
+    pub(crate) fn distance(self, other: Self) -> f64 {
+        let level = (self.level / other.level).ln().abs().min(2.0);
+        let roughness = (self.roughness / other.roughness).ln().abs().min(2.0);
+        (0.65 * level + 0.35 * roughness) as f64
+    }
+}
+
+fn period_and_confidence(slice: &[i16], sr: u32) -> (f32, f32) {
     let n = slice.len();
     let default = sr as f32 / 205.0;
     if n < (sr as usize / 275).max(16) {
-        return default;
+        return (default, 0.0);
     }
     let lag_min = (sr as usize / 500).max(1);
     let lag_max = (sr as usize / 100).min(n - 8);
     if lag_max <= lag_min {
-        return default;
+        return (default, 0.0);
     }
     let mut best_lag = 80usize;
     let mut best_c = -1f32;
@@ -259,7 +341,7 @@ pub fn estimate_period(slice: &[i16], sr: u32) -> f32 {
             best_lag = lag;
         }
     }
-    best_lag as f32
+    (best_lag as f32, best_c)
 }
 
 /// Join a selected unit segment into the output buffer.
@@ -274,13 +356,15 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     }
     let tail = &out[out.len().saturating_sub(400)..];
     let head = &seg[..seg.len().min(400)];
-    let mut p_tail = estimate_period(tail, sr);
-    let p_head = estimate_period(head, sr);
-    if (p_tail / p_head - 1.0).abs() > 0.5 {
-        p_tail = p_head;
-    }
+    let (p_tail, tail_conf) = period_and_confidence(tail, sr);
+    let (p_head, head_conf) = period_and_confidence(head, sr);
+    let periodic = tail_conf > 0.55 && head_conf > 0.55 && (p_tail / p_head - 1.0).abs() <= 0.5;
     let min_overlap = (sr as usize / 1000).max(4);
-    let ov = ((p_tail * 0.35).round() as usize).clamp(min_overlap, min_overlap * 2);
+    let ov = if periodic {
+        ((p_tail * 0.48).round() as usize).clamp(min_overlap, min_overlap * 3)
+    } else {
+        min_overlap
+    };
     let ov = ov.min(out.len() / 2).min(seg.len() / 2);
     if ov < 4 {
         out.extend_from_slice(seg);
@@ -289,7 +373,13 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     // Find the incoming phase offset maximizing normalized correlation with
     // the outgoing tail window.
     let tail_w = &out[out.len() - ov..];
-    let max_shift = ov.min(seg.len() - ov);
+    let max_shift = if periodic {
+        (p_head as usize / 2)
+            .min(min_overlap * 2)
+            .min(seg.len() - ov)
+    } else {
+        0
+    };
     let mut best_s = 0usize;
     let mut best_c = -2f32;
     for s in 0..=max_shift {
@@ -313,7 +403,7 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     }
     // Only skip into the incoming segment for a strongly periodic alignment;
     // otherwise keep its onset intact (important for plosives/unvoiced starts).
-    if best_c < 0.55 || best_s > ov / 2 {
+    if best_c < 0.55 {
         best_s = 0;
     }
     let in_w = &seg[best_s..best_s + ov];
@@ -327,11 +417,25 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
         sc.weights.push(w);
     }
     let start = out.len() - ov;
-    // crossfade into tail region using dst alias via temporary? We can compute
-    // directly from old tail + in_w without aliasing.
     sc.mixed.clear();
     sc.mixed.resize(ov, 0i16);
     simd::crossfade_i16(&mut sc.mixed, tail_w, in_w, &sc.weights);
+    // A linear crossfade between unrelated waveforms loses up to 3 dB.
+    // Restore the energy through the overlap while preserving both endpoints.
+    if best_c < 0.55 {
+        let peak = sc.mixed.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0) as f32;
+        let input_peak = tail_w
+            .iter()
+            .chain(in_w)
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0) as f32;
+        let max_gain = (input_peak / peak.max(1.0)).max(1.0);
+        for (sample, &w) in sc.mixed.iter_mut().zip(&sc.weights) {
+            let gain = (1.0 - 2.0 * w * (1.0 - w)).sqrt().recip().min(max_gain);
+            *sample = (*sample as f32 * gain).round() as i16;
+        }
+    }
     out.truncate(start);
     out.extend_from_slice(&sc.mixed);
     out.extend_from_slice(&seg[best_s + ov..]);
@@ -562,108 +666,158 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
         y += 0.22 * (x[i] as f32 - y);
         sc.lp[i] = y;
     }
-    // Smoothed voiced confidence per sample (binary voiced mask).
+    // Smoothed voiced confidence per sample.
     sc.vconf.resize(n, 0f32);
     for i in 0..n {
         let (_, c) = track.at(i as f32);
         sc.vconf[i] = ((c - 0.35) / 0.30).clamp(0.0, 1.0);
     }
+    let decay = 1.0 - (-1.0 / (0.0025 * sr as f32)).exp();
     let mut smooth = sc.vconf.first().copied().unwrap_or(0.0);
     for i in 0..n {
-        smooth += 0.02 * (sc.vconf[i] - smooth);
+        smooth += decay * (sc.vconf[i] - smooth);
         sc.vconf[i] = smooth;
+    }
+    smooth = sc.vconf[n - 1];
+    for confidence in sc.vconf.iter_mut().rev() {
+        smooth += decay * (*confidence - smooth);
+        *confidence = smooth;
     }
     sc.acc.clear();
     sc.acc.resize(n, 0.0);
     sc.wsum.clear();
     sc.wsum.resize(n, 0.0);
-    let mut t = 0f32;
     let hi_bound = n as f32;
-    let mut safety = 0usize;
-    while t < hi_bound && safety < n {
-        safety += 1;
-        let ts = t / sr as f32;
-        let (period, _conf) = track.at(t);
-        let per = period.clamp(sr as f32 / 550.0, sr as f32 / 65.0);
-        let src_f0 = sr as f32 / per;
-        let fac = factor(ts as f64, src_f0, base_f0).clamp(0.5, 2.0);
-        let hop = (per / fac).max(16.0);
-        let epoch = find_epoch(&sc.lp, t, per, n);
-        let wlen = ((per * 2.0).round() as usize).clamp(16, sr as usize / 25);
-        let half = wlen / 2;
-        hann_weights(wlen, &mut sc.hann);
-        sc.src_win.clear();
-        sc.src_win.resize(wlen, 0);
-        for i in 0..wlen {
-            let si = epoch as isize - half as isize + i as isize;
-            if si >= 0 && (si as usize) < n {
-                sc.src_win[i] = x[si as usize];
+    // Generate the source and output pulse trains per voiced region. The
+    // first output epoch is anchored to the source; noise-only spans keep
+    // their original waveform and no synthetic epoch crosses a long gap.
+    let mut region = 0;
+    while region < n {
+        while region < n && sc.vconf[region] < 0.30 {
+            region += 1;
+        }
+        if region == n {
+            break;
+        }
+        let start = region;
+        while region < n && sc.vconf[region] >= 0.30 {
+            region += 1;
+        }
+        let end = region;
+        let (period, _) = track.at(start as f32);
+        if end - start < period as usize {
+            continue;
+        }
+        sc.marks.clear();
+        let first = find_epoch(&sc.lp, start as f32 + 0.5 * period, period, n).max(start);
+        if first >= end {
+            continue;
+        }
+        sc.marks.push(first);
+        let mut previous = first;
+        while previous < end {
+            let (period, _) = track.at(previous as f32);
+            let next = next_epoch(
+                &sc.lp,
+                previous,
+                period.clamp(sr as f32 / 550.0, sr as f32 / 65.0),
+            );
+            if next >= end {
+                break;
             }
+            sc.marks.push(next);
+            previous = next;
         }
-        let out_start = t - half as f32;
-        // Batch the valid window range through the runtime-dispatched SIMD
-        // overlap-add kernel (scalar fallback when unsupported).
-        let mut i0 = 0usize;
-        while i0 < wlen && out_start + (i0 as f32) < 0.0 {
-            i0 += 1;
-        }
-        let mut i1 = wlen;
-        while i1 > i0 && out_start + ((i1 - 1) as f32) >= hi_bound {
-            i1 -= 1;
-        }
-        if i0 < i1 {
-            let base = (out_start + i0 as f32) as usize;
-            let len = i1 - i0;
-            if base + len <= n {
-                simd::mix_add_f32_and_wsum(
-                    &mut sc.acc[base..base + len],
-                    &mut sc.wsum[base..base + len],
-                    &sc.src_win[i0..i1],
-                    &sc.hann[i0..i1],
-                );
-            } else {
-                for i in i0..i1 {
-                    let oi = (out_start + i as f32) as usize;
-                    if oi < n {
-                        let w = sc.hann[i];
-                        sc.acc[oi] += sc.src_win[i] as f32 * w;
-                        sc.wsum[oi] += w;
+        let mut t = first as f32;
+        let mut mark_index = 0usize;
+        while t < end as f32 {
+            let ts = t / sr as f32;
+            let (period, _conf) = track.at(t);
+            let per = period.clamp(sr as f32 / 550.0, sr as f32 / 65.0);
+            let src_f0 = sr as f32 / per;
+            let fac = factor(ts as f64, src_f0, base_f0).clamp(0.5, 2.0);
+            let hop = (per / fac).max(16.0);
+            while mark_index + 1 < sc.marks.len()
+                && (sc.marks[mark_index + 1] as f32 - t).abs()
+                    < (sc.marks[mark_index] as f32 - t).abs()
+            {
+                mark_index += 1;
+            }
+            let epoch = sc.marks[mark_index];
+            let wlen = ((per * 2.0).round() as usize).clamp(16, sr as usize / 25);
+            let half = wlen / 2;
+            hann_weights(wlen, &mut sc.hann);
+            sc.src_win.clear();
+            sc.src_win.resize(wlen, 0);
+            for i in 0..wlen {
+                let si = epoch as isize - half as isize + i as isize;
+                if si >= 0 && (si as usize) < n {
+                    sc.src_win[i] = x[si as usize];
+                }
+            }
+            let out_start = t - half as f32;
+            // Batch the valid window range through the runtime-dispatched SIMD
+            // overlap-add kernel (scalar fallback when unsupported).
+            let mut i0 = 0usize;
+            while i0 < wlen && out_start + (i0 as f32) < 0.0 {
+                i0 += 1;
+            }
+            let mut i1 = wlen;
+            while i1 > i0 && out_start + ((i1 - 1) as f32) >= hi_bound {
+                i1 -= 1;
+            }
+            if i0 < i1 {
+                let base = (out_start + i0 as f32) as usize;
+                let len = i1 - i0;
+                if base + len <= n {
+                    simd::mix_add_f32_and_wsum(
+                        &mut sc.acc[base..base + len],
+                        &mut sc.wsum[base..base + len],
+                        &sc.src_win[i0..i1],
+                        &sc.hann[i0..i1],
+                    );
+                } else {
+                    for i in i0..i1 {
+                        let oi = (out_start + i as f32) as usize;
+                        if oi < n {
+                            let w = sc.hann[i];
+                            sc.acc[oi] += sc.src_win[i] as f32 * w;
+                            sc.wsum[oi] += w;
+                        }
                     }
                 }
             }
+            t += hop;
         }
-        t += hop;
     }
+    // Measure the blend before quantizing. RMS compensation must not
+    // saturate the source peaks before the final gain stage.
     sc.proc.clear();
     sc.proc.reserve(n);
-    for i in 0..n {
-        let w = sc.wsum[i];
-        let p = if w > 1e-4 {
-            (sc.acc[i] / w).round().clamp(-32768.0, 32767.0) as i16
-        } else {
-            x[i]
-        };
-        sc.proc.push(p);
-    }
-    out.clear();
-    out.reserve(n);
-    for i in 0..n {
-        let c = sc.vconf[i];
-        let v = x[i] as f32 * (1.0 - c) + sc.proc[i] as f32 * c;
-        out.push(v.round().clamp(-32768.0, 32767.0) as i16);
-    }
-    // Preserve overall loudness.
     let (mut e_in, mut e_out) = (0f64, 0f64);
     for i in 0..n {
-        e_in += (x[i] as f64) * (x[i] as f64);
-        e_out += (out[i] as f64) * (out[i] as f64);
+        let dry = x[i] as f32;
+        let w = sc.wsum[i];
+        let v = if w > 0.01 {
+            let confidence = sc.vconf[i] * (w / 0.25).min(1.0);
+            dry + confidence * (sc.acc[i] / w - dry)
+        } else {
+            dry
+        };
+        sc.proc.push(v);
+        e_in += (dry as f64).powi(2);
+        e_out += (v as f64).powi(2);
     }
     if e_out > 1.0 && e_in > 1.0 {
         let gain = ((e_in / e_out).sqrt() as f32).clamp(0.5, 2.0);
         if (gain - 1.0).abs() > 0.01 {
-            simd::apply_gain_i16(out, gain);
+            for v in &mut sc.proc {
+                *v *= gain;
+            }
         }
     }
+    out.resize(n, 0);
+    crate::style::write_pcm(&mut sc.proc, out, sr, 32767.0);
 }
 
 /// Apply linear gain, spectral tilt and clamp; in-place.

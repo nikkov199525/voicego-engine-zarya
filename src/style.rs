@@ -577,7 +577,6 @@ impl FftPlan {
 /// preserving duration and pitch.  `scale` > 1 raises formants, < 1 lowers
 /// them.  Neutral values (<0.3% from 1.0) bypass entirely.
 pub fn formant_warp(buf: &mut [i16], sr: u32, scale: f32) {
-    let _ = sr;
     let scale = finite_or(scale, 1.0);
     if (scale - 1.0).abs() <= 0.003 || buf.len() < 64 {
         return;
@@ -678,11 +677,11 @@ pub fn formant_warp(buf: &mut [i16], sr: u32, scale: f32) {
     }
     // Periodic Hann^2 at 75% overlap sums to 1.5; zero padding puts the full
     // original signal in the interior where that overlap is complete.
-    let norm = 1.0 / 1.5;
-    for (i, slot) in buf.iter_mut().enumerate() {
-        let v = ola[pad + i] * norm * 32768.0;
-        *slot = v.round().clamp(-32768.0, 32767.0) as i16;
+    let samples = &mut ola[pad..pad + buf.len()];
+    for v in samples.iter_mut() {
+        *v *= 32768.0 / 1.5;
     }
+    write_pcm(samples, buf, sr, 32767.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -795,17 +794,14 @@ pub fn apply_eq(buf: &mut [i16], sr: u32, cfg: &StyleConfig) {
     {
         return;
     }
-    let sr = sr as f32;
-    let mut low = Biquad::low_shelf(sr, 200.0, cfg.eq_low_db);
-    let mut presence = Biquad::peaking(sr, 3000.0, 1.2, cfg.eq_presence_db);
-    let mut high = Biquad::high_shelf(sr, 5000.0, cfg.eq_high_db);
-    for s in buf.iter_mut() {
-        let mut v = *s as f32;
-        v = low.process(v);
-        v = presence.process(v);
-        v = high.process(v);
-        *s = v.round().clamp(-32768.0, 32767.0) as i16;
-    }
+    let mut low = Biquad::low_shelf(sr as f32, 200.0, cfg.eq_low_db);
+    let mut presence = Biquad::peaking(sr as f32, 3000.0, 1.2, cfg.eq_presence_db);
+    let mut high = Biquad::high_shelf(sr as f32, 5000.0, cfg.eq_high_db);
+    let mut samples: Vec<_> = buf
+        .iter()
+        .map(|&s| high.process(presence.process(low.process(s as f32))))
+        .collect();
+    write_pcm(&mut samples, buf, sr, 32767.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -895,34 +891,68 @@ pub fn mix_breath(buf: &mut [i16], sr: u32, breath_db: f32, seed: u32) {
     let k = target_rms as f64 / (joint_sq / n as f64).sqrt();
     for i in 0..n {
         let add = (noise[i] as f64 * k * env[i] as f64) as f32;
-        let v = buf[i] as f32 + add;
-        buf[i] = v.round().clamp(-32768.0, 32767.0) as i16;
+        noise[i] = buf[i] as f32 + add;
     }
+    write_pcm(&mut noise, buf, sr, 32767.0);
 }
 
 // ---------------------------------------------------------------------------
 // Output tone / gain / soft limiter
 // ---------------------------------------------------------------------------
 
-const SOFT_KNEE: f32 = 32767.0 * 0.90;
-const SOFT_CEIL: f32 = 32767.0 * 0.99;
+const OUTPUT_PEAK: f32 = 24000.0;
 
-#[inline]
-fn soft_limit(v: f32) -> f32 {
-    let a = v.abs();
-    if a <= SOFT_KNEE {
-        return v;
+/// The complete phrase is available. Follow future peaks backwards for a
+/// gradual attack and past peaks forwards for a slower release. This keeps
+/// the waveform proportional through a loud cycle, including before the peak.
+pub(crate) fn write_pcm(samples: &mut [f32], dst: &mut [i16], sr: u32, ceiling: f32) {
+    debug_assert_eq!(samples.len(), dst.len());
+    if samples.iter().any(|v| v.abs() > ceiling) {
+        let sr = sr.max(1) as f32;
+        let attack = (-1.0 / (0.004 * sr)).exp();
+        let release = (-1.0 / (0.045 * sr)).exp();
+        // Hold the gain through the crest of a waveform. Otherwise every
+        // increasing sample on the way to a peak would hit the ceiling.
+        let hold = (sr * 0.0015).round() as usize;
+        let mut remaining = 0;
+        let mut peak = ceiling;
+        let mut envelope = Vec::with_capacity(samples.len());
+        for &v in samples.iter().rev() {
+            if v.abs() >= peak {
+                peak = v.abs();
+                remaining = hold;
+            } else if remaining > 0 {
+                remaining -= 1;
+            } else {
+                peak = (peak * attack).max(v.abs()).max(ceiling);
+            }
+            envelope.push(peak);
+        }
+        peak = ceiling;
+        remaining = 0;
+        for (v, ahead) in samples.iter_mut().zip(envelope.into_iter().rev()) {
+            if ahead >= peak {
+                peak = ahead;
+                remaining = hold;
+            } else if remaining > 0 {
+                remaining -= 1;
+            } else {
+                peak = (peak * release).max(ahead);
+            }
+            *v *= ceiling / peak;
+        }
     }
-    let span = SOFT_CEIL - SOFT_KNEE;
-    let t = (a - SOFT_KNEE) / span;
-    let y = SOFT_KNEE + span * (t / (1.0 + t));
-    y.copysign(v)
+    for (slot, &v) in dst.iter_mut().zip(samples.iter()) {
+        *slot = v.round() as i16;
+    }
 }
 
-/// Apply the existing tone control, linear gain and a soft limiter so S16
-/// output never hard-clips (peak <= 0.99 full scale).  The neutral path
-/// (tone 0, gain 1, all samples below the soft knee) is an exact no-op.
+/// Apply tone and gain with headroom for playback and resampling.
 pub fn apply_output(buf: &mut [i16], gain: f32, tone: f32) {
+    apply_output_at_rate(buf, gain, tone, 22050);
+}
+
+pub(crate) fn apply_output_at_rate(buf: &mut [i16], gain: f32, tone: f32, sr: u32) {
     let gain = if gain.is_finite() {
         gain.clamp(0.0, 4.0)
     } else {
@@ -941,7 +971,7 @@ pub fn apply_output(buf: &mut [i16], gain: f32, tone: f32) {
     }
     let tone_active = tone.abs() > 1e-4;
     if !tone_active && (gain - 1.0).abs() < 1e-6 {
-        let needs_limit = buf.iter().any(|&s| (s as f32).abs() > SOFT_KNEE);
+        let needs_limit = buf.iter().any(|&s| (s as f32).abs() > OUTPUT_PEAK);
         if !needs_limit {
             return;
         }
@@ -952,8 +982,9 @@ pub fn apply_output(buf: &mut [i16], gain: f32, tone: f32) {
         0.0
     };
     let mut lp = 0f32;
-    for s in buf.iter_mut() {
-        let mut v = *s as f32;
+    let mut samples = Vec::with_capacity(buf.len());
+    for &s in buf.iter() {
+        let mut v = s as f32;
         if tone_active {
             lp += a * (v - lp);
             v = if tone > 0.0 {
@@ -962,9 +993,9 @@ pub fn apply_output(buf: &mut [i16], gain: f32, tone: f32) {
                 lp + (1.0 - (-tone)) * (v - lp) * 0.5
             };
         }
-        v = soft_limit(v * gain);
-        *s = v.round().clamp(-SOFT_CEIL, SOFT_CEIL) as i16;
+        samples.push(v * gain);
     }
+    write_pcm(&mut samples, buf, sr, OUTPUT_PEAK);
 }
 
 /// List the static built-in preset names as a NUL-terminated C string.
@@ -1342,8 +1373,8 @@ breath_db = 0
         apply_output(&mut buf, 2.0, 0.0);
         assert!(buf.iter().all(|&s| s > -32768 && s < 32767));
         let peak = buf.iter().map(|&s| (s as i32).abs()).max().unwrap();
-        assert!(peak <= 32440, "peak {peak}");
-        assert!(peak > 25000, "peak {peak}");
+        assert_eq!(peak, OUTPUT_PEAK as i32);
+        assert_eq!(buf[2], -21973);
         // Neutral path leaves normal-level samples unchanged.
         let orig = vec![100i16, -200, 3000, -12000];
         let mut neutral = orig.clone();
@@ -1353,6 +1384,21 @@ breath_db = 0
         let mut muted = orig.clone();
         apply_output(&mut muted, 0.0, 0.0);
         assert!(muted.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn peak_control_preserves_cycles_and_recovers_level() {
+        let mut samples = vec![2000; 11025];
+        samples[1000] = 16000;
+        samples[1001] = 20000;
+        samples[1002] = 16000;
+        apply_output(&mut samples, 2.0, 0.0);
+        assert_eq!(samples[1001], 24000);
+        assert!((samples[1000] - 19200).abs() < 300);
+        assert!((samples[1002] - 19200).abs() < 300);
+        assert!(samples[999] < 3000 && samples[1003] < 3000);
+        assert_eq!(samples[0], 4000);
+        assert_eq!(samples[11024], 4000);
     }
 
     #[test]
