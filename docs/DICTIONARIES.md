@@ -1,6 +1,6 @@
 # Dictionaries
 
-Zarya starts from a built-in Russian lexicon and overlays external dictionary
+Zarya starts from built-in Russian and English lexicons and overlays external dictionary
 files or directories (`--dict PATH` / `SynthParams::dict_path`, C
 `zarya_tts_params.dict_path`, or `ZARYA_DICT_DIR`). Overlays replace entries
 by key; new words are appended. Built-in files live in `dicts/`:
@@ -13,6 +13,7 @@ by key; new words are appended. Built-in files live in `dicts/`:
 | `ru_abbreviations.tsv` | abbreviation expansions | 61 |
 | `ru_numbers.tsv` | Russian number forms | 109 |
 | `ru_pronunciation.tsv` | whole-word raw-phone exceptions | 8 |
+| `en_pronunciation.tsv` | English raw-phone pronunciation exceptions | curated |
 
 ## Formats
 
@@ -21,7 +22,7 @@ can use tab-separated TSV or the legacy line syntax noted below. A file may
 also contain section headers to mix kinds in one file:
 `[stress]`, `[pronunciation]`, `[homographs]`, `[abbreviations]`, `[numbers]`.
 Without headers, filenames `ru_stress*.tsv`, `ru_pronunciation*.tsv`,
-`ru_homographs*.tsv`, `ru_abbreviations*.tsv`, `ru_numbers*.tsv` select the
+`en_pronunciation*.tsv`, `ru_homographs*.tsv`, `ru_abbreviations*.tsv`, `ru_numbers*.tsv` select the
 kind; otherwise each line is inferred.
 
 ### Stress
@@ -54,6 +55,11 @@ word<TAB>p1 p2 ...
 Each token is one symbol from the raw phone alphabet documented in
 `docs/VOICE_PACK.md` (see `dicts/ru_pronunciation.tsv`). Legacy form:
 `word = p1 p2 ...`. Use this for lexical exceptions that G2P cannot derive.
+
+English lookup is case-insensitive. Unknown English words use productive
+spelling rules and initialisms use names of letters. Pronunciations are mapped
+to the shared acoustic inventory. Loading an invalid overlay returns an error
+and leaves the previous dictionary unchanged.
 
 ### Homographs
 

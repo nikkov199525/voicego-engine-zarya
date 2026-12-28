@@ -27,6 +27,9 @@ jobs:
       - name: Run tests without private voice packs
         run: cargo test --release --locked
 
+      - name: Test objective quality metrics
+        run: python3 -m unittest discover -s tests -p test_metrics.py
+
       - name: Build C ABI artifacts
         run: ./scripts/build_ffi.sh --locked
 

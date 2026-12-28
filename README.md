@@ -2,7 +2,7 @@
 
 **zarya** is an independent, dependency-free, clean-room Russian text-to-speech
 engine written in Rust: a streaming unit-selection synthesizer with
-pitch-synchronous concatenation (TD-PSOLA), a built-in Russian G2P/lexicon
+pitch-synchronous concatenation (TD-PSOLA), a built-in Russian and English G2P/lexicon
 frontend, runtime SIMD dispatch, optional sentence-parallel synthesis, bounded
 persona/timbre presets and a stable C ABI v1 (`zarya_tts_*`). The default voice
 is **`sonya`** (Russian, 22,050 Hz mono S16LE).
@@ -11,6 +11,13 @@ The crate ships **no voice data**: audio samples, the unit database and
 metadata live in an external voice pack directory (see
 [docs/VOICE_PACK.md](docs/VOICE_PACK.md)). The default build is self-contained
 Rust with no third-party crates or C libraries.
+
+## Branches
+
+`main` is the shared VoiceGo-compatible engine. `nvda` contains the Windows
+NVDA integration and `android` contains the Android TTS service. Both platform
+branches integrate the shared engine from `main` and use the same external
+voice pack format. Supply your own pack when building the platform packages.
 
 ## Build
 
@@ -24,6 +31,7 @@ Artifacts (under `target/release/` unless `CARGO_TARGET_DIR` is set):
 
 - `zarya-tts` — command-line synthesizer;
 - `libzarya_tts.so` / `libzarya_tts.a` — shared/static C ABI library;
+- `zarya-tts.exe` / `zarya_tts.dll` — Windows executable/shared library;
 - header: `include/zarya_tts.h`.
 
 Voice pack discovery order: `ZARYA_VOICE_DIR`, then
@@ -56,6 +64,7 @@ deterministic `zarya-voice-sonya-1.0.0.tar.gz` archive with `.sha256` and
 zarya-tts --pack /path/to/sonya --text "Привет, как дела?" --out hello.wav
 zarya-tts --pack /path/to/sonya --text-file input.txt --out long.wav --jobs 4
 zarya-tts --pack /path/to/sonya --text "Привет" --out hello.wav --stream --chunk 256
+zarya-tts --pack /path/to/sonya --text "@A0" --spell --out letters.wav
 zarya-tts --pack /path/to/sonya --text "Привет" --out hello.wav --rate 1.2 --pitch 1.1 --tone 0.2 --volume 1.0
 zarya-tts --pack /path/to/sonya --text "необычноеслово" --print-phones
 zarya-tts --pack /path/to/sonya --text "Привет" --dict custom_dict.tsv --out hello.wav
@@ -69,7 +78,7 @@ Options: `--pack DIR`, `--voice NAME`, `--text TEXT`, `--text-file FILE`,
 `--list-presets`, `--pitch-semitones ST`, `--formant F`, `--eq-low DB`,
 `--eq-presence DB`, `--eq-high DB`, `--breath-db DB`, `--pause-scale F`,
 `--rate R`, `--pitch P`, `--tone T`, `--volume V`, `--chunk N`, `--jobs N`,
-`--stream`, `--cancel-chunks N`, `--print-phones`, `--dump-plan`, `--simd`,
+`--stream`, `--cancel-chunks N`, `--spell`, `--print-phones`, `--dump-plan`, `--simd`,
 `--version`, `--help`.
 
 Controls are clamped to safe ranges: rate 0.4–4.0, pitch 0.5–2.0, tone
@@ -84,6 +93,13 @@ a custom dictionary file or directory. `--list-presets` prints canonical
 preset names (including pack-defined personas when a pack is opened);
 `--preset`/`--persona` select a timbre preset, and explicit style flags
 override the preset fields.
+
+A single Unicode character is announced by name. `--spell` announces each
+character of a longer input. English or mixed text uses curated pronunciations,
+initialisms and productive spelling rules mapped to the Russian pack's phones.
+English phonemes and out-of-vocabulary words are approximations. Numeric and
+technical text supports dates, times, decimals, versions, abbreviations, paths
+and email addresses. Rate scaling preserves pitch.
 
 ## Personas and presets
 
@@ -108,7 +124,7 @@ below full scale (`<= 0.99`, no hard clips).
 
 ## Dictionaries
 
-Built-in Russian dictionaries live in `dicts/*.tsv` and are overlaid by
+Built-in dictionaries live in `dicts/*.tsv` and are overlaid by
 `ZARYA_DICT_DIR`, then per-call `--dict PATH` /
 `SynthParams::dict_path` / `zarya_tts_params.dict_path`:
 
@@ -120,6 +136,7 @@ Built-in Russian dictionaries live in `dicts/*.tsv` and are overlaid by
 | `ru_abbreviations.tsv` | abbreviation expansions |
 | `ru_numbers.tsv` | Russian number forms |
 | `ru_pronunciation.tsv` | whole-word raw-phone exceptions |
+| `en_pronunciation.tsv` | English raw-phone pronunciation lexicon |
 
 See [docs/DICTIONARIES.md](docs/DICTIONARIES.md) for formats, section
 headers, loading order and error handling.
@@ -132,7 +149,8 @@ cancellation, JSON voice listing, preset listing (`zarya_tts_preset_names`)
 and error strings. `zarya_tts_params` was extended backward-compatibly in
 0.2.0 with `preset`/`persona`, override `flags`, `pitch_semitones`,
 `formant_scale`, `eq_*_db`, `breath_db` and `pause_scale`; callers built with
-the 0.1 layout (legacy `struct_size`) still work with neutral persona defaults:
+the 0.1 layout (legacy `struct_size`) are accepted with neutral persona defaults.
+Use the size-aware initializer when allocating a legacy layout (see [docs/ABI.md](docs/ABI.md)):
 
 ```c
 zarya_tts_engine *eng = NULL;
@@ -157,6 +175,8 @@ negative `ZARYA_TTS_ERR_*` codes with a thread-local message from
 | Module | Role |
 |---|---|
 | `src/g2p.rs` | Russian normalization, numbers/abbreviations, stress/homograph/pronunciation dictionaries, G2P to the 57-symbol raw phone alphabet, voicing assimilation |
+| `src/english.rs` | English numbers, initialisms and fallback pronunciation |
+| `src/characters.rs` | Unicode character names and spelling mode |
 | `src/selector.rs` | unit candidate lookup scoring: fitted context duration target + candidate rank + splice/paired-half cost |
 | `src/psola.rs` | phase-aligned COLA unit joins and TD-PSOLA target-F0 shaping around the voice base F0 |
 | `src/simd.rs` | runtime CPU dispatch for overlap-add (`AVX2`/`SSE2`/`NEON`/scalar) |
@@ -193,6 +213,14 @@ C ABI lifecycle/presets/legacy layout. Objective quality metrics (duration,
 log-band correlation, DTW, envelope, F0, clicks/shimmer) live in
 `tools/metrics.py` and `scripts/quality_gate.py`. Pack-dependent tests skip
 with a clear note when no pack is available.
+
+The quality gate reports log-band spectral similarity and voiced F0 on a
+monotone DTW alignment. It also reports uniform-timeline spectral/F0 metrics,
+duration deviation and the timeline energy envelope to evaluate timing.
+It rejects empty speech, missing voiced comparisons and unmatched WAV names.
+These measurements require paired 22.05 kHz mono S16LE files and complement
+independent listening tests. The click and shimmer values are discontinuity
+and frame-level envelope proxies.
 
 ## Release and CI
 

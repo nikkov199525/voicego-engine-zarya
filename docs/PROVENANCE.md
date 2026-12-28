@@ -11,14 +11,15 @@ libraries are linked at runtime.
 
 The synthesis engine uses:
 
-- a hand-written Russian frontend (character rules, reductions, voicing
+- hand-written Russian and English frontend rules (character names, reductions, voicing
   assimilation, number/abbreviation normalizer, lexicon lookup, suffix stress
   model);
 - duration/weight constants fitted numerically to reference utterance
   measurements (small numeric coefficients only — no audio samples or
   reference recordings are embedded);
 - original unit selection scoring, phase-aligned Hann/COLA concatenation and
-  TD-PSOLA around a fixed voice base F0 (205 Hz);
+  TD-PSOLA around a fixed voice base F0 (215 Hz) and pitch-preserving waveform
+  similarity overlap-add time scaling;
 - original streaming/sink logic and C ABI wrappers;
 - original bounded persona DSP: cepstrally smoothed STFT spectral-envelope
   formant warp, RBJ-style biquad low-shelf/presence/high-shelf EQ,
@@ -28,7 +29,7 @@ The synthesis engine uses:
 ## Dictionaries
 
 `dicts/*.tsv` are original curated data files containing Russian words, stress
-ordinals, homograph rules, abbreviation expansions, number forms and raw-phone
+ordinals, homograph rules, abbreviation expansions, number forms and Russian and English raw-phone
 pronunciation examples. They are UTF-8 text, editable and dual-licensed with
 the crate. They contain no recovered data tables from any external product.
 

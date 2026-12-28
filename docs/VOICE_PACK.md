@@ -25,6 +25,9 @@ Comments start with `#`; lines are `key<TAB>value`:
 | `name` | voice name exposed through the engine/CLI | directory name |
 | `language` | BCP-47-ish language tag | `ru` |
 | `sample_rate` | PCM sample rate in Hz, 8,000–96,000 | `22050` |
+| `channels` | PCM channel count (must be `1`) | `1` |
+| `sample_format` | PCM encoding (must be `s16le`) | `s16le` |
+| `output_gain` | calibrated linear output gain, 0.25–4.0 | `1.7` for Sonya, `1.0` otherwise |
 | `version` | pack version string | `0.1.0` |
 
 Example:
@@ -47,6 +50,11 @@ s1 = round((start_ticks + dur_ticks) * sample_rate / 10000)
 ```
 
 A 0.1 ms tick unit means `start` and `dur` are in 1/10,000 s.
+
+The Rust API also supports PCM stored inside a larger file through
+`SynthEngine::open_with_sample_range`. The offset is measured in bytes and
+may be odd, while the length is even and must cover every nonempty unit.
+Reads are bounded by that range, enabling stored ZIP/APK PCM without extraction.
 
 ### `unitdb.dat`
 
