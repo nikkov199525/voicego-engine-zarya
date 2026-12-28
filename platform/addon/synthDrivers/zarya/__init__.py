@@ -1,0 +1,199 @@
+from collections import OrderedDict
+from pathlib import Path
+from queue import Empty, Queue
+from threading import RLock, Thread
+
+import config
+import nvwave
+from logHandler import log
+from speech.commands import (BreakCommand, CharacterModeCommand, IndexCommand,
+                             PitchCommand, RateCommand, VolumeCommand)
+from synthDriverHandler import (SynthDriver as Base, VoiceInfo, synthDoneSpeaking,
+                                synthIndexReached)
+
+from . import native, packs
+
+PRESETS = {
+    "neutral": "Нейтральный", "warm": "Тёплый", "bright": "Яркий",
+    "soft": "Мягкий", "young": "Молодой", "deep": "Глубокий", "radio": "Радио",
+    "resonant": "Резонансный", "whisper": "Шёпот", "velvet": "Бархатный",
+    "warmbreath": "Тёплый с придыханием", "softlow": "Мягкий низкий",
+}
+
+
+def voices_dir():
+    return Path(__file__).resolve().parents[2] / "voices"
+
+def speech_rate(percent):
+    """Map the NVDA percentage to the calibrated voice rate multiplier."""
+    legacy = 10 + 1.4 * max(0, min(100, percent))
+    return 0.5 + legacy / 100 if legacy <= 50 else min(4.0, 1 + (legacy - 50) * 0.03)
+
+
+class SynthDriver(Base):
+    name = "zarya"
+    description = "Zarya"
+    supportedSettings = (Base.VoiceSetting(), Base.VariantSetting(), Base.RateSetting(),
+                         Base.PitchSetting(), Base.VolumeSetting())
+    supportedCommands = {IndexCommand, BreakCommand, CharacterModeCommand,
+                         RateCommand, PitchCommand, VolumeCommand}
+    supportedNotifications = {synthIndexReached, synthDoneSpeaking}
+
+    @classmethod
+    def check(cls):
+        return native.library_path().is_file() and any(
+            packs.installed(voices_dir(), key) for key in packs.CATALOG)
+
+    def __init__(self):
+        self.rate = 40
+        self.pitch = 50
+        self.volume = 100
+        self.variant = "neutral"
+        self._voice = next(iter(self.availableVoices))
+        self._dll = native.load(native.library_path())
+        self._player = nvwave.WavePlayer(1, 22050, 16, outputDevice=config.conf["audio"]["outputDevice"])
+        self._queue = Queue()
+        self._lock = RLock()
+        self._generation = 0
+        self._terminated = False
+        self._engine = None
+        self._thread = Thread(target=self._worker, name="Zarya", daemon=True)
+        self._thread.start()
+
+    def _getAvailableVoices(self):
+        return OrderedDict((key, VoiceInfo(key, info["name"], "ru_RU"))
+                           for key, info in packs.CATALOG.items()
+                           if packs.installed(voices_dir(), key))
+
+    def _getAvailableVariants(self):
+        return OrderedDict((key, VoiceInfo(key, name)) for key, name in PRESETS.items())
+
+    def _get_voice(self):
+        return self._voice
+
+    def _set_voice(self, value):
+        if value in self.availableVoices and value != self._voice:
+            self.cancel()
+            self._voice = value
+
+    def _get_variant(self):
+        return self._preset
+
+    def _set_variant(self, value):
+        self._preset = value if value in PRESETS else "neutral"
+
+    def _get_rate(self):
+        return self._rate
+
+    def _set_rate(self, value):
+        self._rate = value
+
+    def _get_pitch(self):
+        return self._pitch
+
+    def _set_pitch(self, value):
+        self._pitch = value
+
+    def _get_volume(self):
+        return self._volume
+
+    def _set_volume(self, value):
+        self._volume = value
+
+    def speak(self, speechSequence):
+        settings = {"rate": self.rate, "pitch": self.pitch, "volume": self.volume}
+        parts = []
+        spelling = False
+        for item in speechSequence:
+            if isinstance(item, str):
+                texts = list(item) if spelling else [item]
+                for text in texts:
+                    if not text or (not spelling and not text.strip() and len(text) != 1):
+                        continue
+                    parts.append((text, speech_rate(settings["rate"]),
+                                  2 ** ((settings["pitch"] - 50) / 50),
+                                  settings["volume"] / 100, self.variant))
+            elif isinstance(item, CharacterModeCommand):
+                spelling = item.state
+            elif isinstance(item, (RateCommand, PitchCommand, VolumeCommand)):
+                settings[item.settingName] = item.newValue
+            elif isinstance(item, (IndexCommand, BreakCommand)):
+                parts.append(item)
+        with self._lock:
+            if not self._terminated:
+                self._queue.put((self._generation, self._voice, parts))
+
+    def _worker(self):
+        current = None
+        while (job := self._queue.get()) is not None:
+            generation, voice, parts = job
+            if generation != self._generation:
+                continue
+            try:
+                if voice != current:
+                    with self._lock:
+                        if self._engine:
+                            self._engine.close()
+                        self._engine = current = None
+                    new_engine = native.Voice(self._dll, voices_dir(), voice)
+                    with self._lock:
+                        self._engine = new_engine
+                        current = voice
+                self._play(generation, parts)
+            except Exception:
+                log.exception("Zarya speech failed")
+            with self._lock:
+                if generation == self._generation and not self._terminated:
+                    synthDoneSpeaking.notify(synth=self)
+        if self._engine:
+            self._engine.close()
+
+    def _play(self, generation, parts):
+        def feed(data):
+            if generation != self._generation:
+                return False
+            self._player.feed(data)
+            return generation == self._generation
+
+        for part in parts:
+            if generation != self._generation:
+                return
+            if isinstance(part, IndexCommand):
+                self._player.sync()
+                if generation == self._generation:
+                    synthIndexReached.notify(synth=self, index=part.index)
+            elif isinstance(part, BreakCommand):
+                remaining = max(0, round(part.time * 22.05))
+                while remaining:
+                    count = min(remaining, 512)
+                    if not feed(bytes(2 * count)):
+                        return
+                    remaining -= count
+            elif not self._engine.speak(*part, feed):
+                return
+        if generation == self._generation:
+            self._player.idle()
+
+    def pause(self, switch):
+        self._player.pause(switch)
+
+    def cancel(self):
+        with self._lock:
+            self._generation += 1
+            if self._engine:
+                self._engine.cancel()
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except Empty:
+                    break
+            self._player.stop()
+
+    def terminate(self):
+        with self._lock:
+            self._terminated = True
+            self.cancel()
+            self._queue.put(None)
+        self._thread.join()
+        self._player.close()
+
