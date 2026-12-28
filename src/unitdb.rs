@@ -105,6 +105,14 @@ impl UnitDb {
         let offs_a = read_u32_vec(&data, B_OFF, N_A)?;
         let keys_d = read_u32_vec(&data, D_OFF, N_D)?;
         let offs_d = read_u32_vec(&data, E_OFF, N_D)?;
+        for (keys, offsets, limit) in [(&keys_a, &offs_a, N_C), (&keys_d, &offs_d, N_F)] {
+            if keys.windows(2).any(|p| p[0] > p[1])
+                || offsets.windows(2).any(|p| p[0] > p[1])
+                || offsets.last().is_some_and(|&o| o as usize > limit)
+            {
+                return Err("unitdb context index is not sorted or has invalid offsets".into());
+            }
+        }
         Ok(Self {
             data,
             keys_a,
@@ -187,7 +195,10 @@ impl UnitDb {
     /// End position of the final unit in 0.1 ms ticks.
     pub fn max_end_ticks(&self) -> u64 {
         (0..self.nrec)
-            .map(|id| self.rec_start(id as u32) as u64 + self.rec_dur(id as u32) as u64)
+            .filter_map(|id| {
+                let dur = self.rec_dur(id as u32);
+                (dur > 0).then(|| self.rec_start(id as u32) as u64 + dur as u64)
+            })
             .max()
             .unwrap_or(0)
     }
@@ -260,56 +271,40 @@ impl UnitDb {
                 self.n_f,
             )
         };
-        let mut idx = Self::find_key(keys, 89 * (89 * cl + cc) + cr);
-        if idx.is_none() {
-            if left_half {
-                if cr != 88 {
-                    idx = Self::find_key(keys, 89 * (89 * cl + cc) + 88);
-                }
-                if idx.is_none() {
-                    idx = Self::find_key(keys, 89 * cc + 0xaa330);
-                }
-            } else {
-                if cl != 88 {
-                    idx = Self::find_key(keys, 89 * (89 * 88 + cc) + cr);
-                }
-                if idx.is_none() {
-                    idx = Self::find_key(keys, 89 * cc + 0xaa330);
+        let context = 89 * (89 * cl + cc) + cr;
+        let one_wildcard = if left_half {
+            89 * (89 * cl + cc) + 88
+        } else {
+            89 * (89 * 88 + cc) + cr
+        };
+        let both_wildcard = 89 * cc + 0xaa330;
+        let fallbacks = [context, one_wildcard, both_wildcard];
+        for (index, key) in fallbacks.into_iter().enumerate() {
+            if fallbacks[..index].contains(&key) {
+                continue;
+            }
+            let Some(i) = Self::find_key(keys, key) else {
+                continue;
+            };
+            let o = offs[i] as usize;
+            let e = if i + 1 < n { offs[i + 1] as usize } else { end };
+            if e < o || e > end {
+                continue;
+            }
+            let start = cand_off + o * 4;
+            let finish = cand_off + e * 4;
+            let Some(slice) = self.data.get(start..finish) else {
+                continue;
+            };
+            out.reserve(e - o);
+            for record in slice.chunks_exact(4) {
+                let cid = u32::from_le_bytes(record.try_into().unwrap());
+                if (cid as usize) < self.nrec && self.rec_dur(cid) > 0 {
+                    out.push(cid);
                 }
             }
-        }
-        let Some(i) = idx else {
-            return;
-        };
-        let o = offs[i] as usize;
-        let e = if i + 1 < n { offs[i + 1] as usize } else { end };
-        if e < o || e > end {
-            return;
-        }
-        let Some(base) = cand_off.checked_add(o.saturating_mul(4)) else {
-            return;
-        };
-        let cnt = e - o;
-        let Some(bytes) = cnt.checked_mul(4) else {
-            return;
-        };
-        if base
-            .checked_add(bytes)
-            .map_or(true, |b| b > self.data.len())
-        {
-            return;
-        }
-        out.reserve(cnt);
-        for j in 0..cnt {
-            let p = base + j * 4;
-            let cid = u32::from_le_bytes([
-                self.data[p],
-                self.data[p + 1],
-                self.data[p + 2],
-                self.data[p + 3],
-            ]);
-            if (cid as usize) < self.nrec && self.rec_dur(cid) > 0 {
-                out.push(cid);
+            if !out.is_empty() {
+                break;
             }
         }
     }

@@ -27,11 +27,26 @@ fi
 
 cargo build --release "$@"
 
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+TARGET="${CARGO_BUILD_TARGET:-}"
+previous=""
+for arg in "$@"; do
+    case "$arg" in
+        --target=*) TARGET="${arg#--target=}" ;;
+        *) if [ "$previous" = --target ]; then TARGET="$arg"; fi ;;
+    esac
+    previous="$arg"
+done
+if [ -n "$TARGET" ]; then
+    TARGET_DIR="$TARGET_DIR/$TARGET"
+fi
+ARTIFACTS="$TARGET_DIR/release"
+
 install -d dist/lib dist/include dist/bin
-install -m 0644 target/release/libzarya_tts.a    dist/lib/libzarya_tts.a
-install -m 0755 target/release/libzarya_tts.so   dist/lib/libzarya_tts.so
-install -m 0644 target/release/libzarya_tts.rlib dist/lib/libzarya_tts.rlib
-install -m 0755 target/release/zarya-tts         dist/bin/zarya-tts
+install -m 0644 "$ARTIFACTS/libzarya_tts.a"    dist/lib/libzarya_tts.a
+install -m 0755 "$ARTIFACTS/libzarya_tts.so"   dist/lib/libzarya_tts.so
+install -m 0644 "$ARTIFACTS/libzarya_tts.rlib" dist/lib/libzarya_tts.rlib
+install -m 0755 "$ARTIFACTS/zarya-tts"         dist/bin/zarya-tts
 install -m 0644 include/zarya_tts.h              dist/include/zarya_tts.h
 
 echo "staged C ABI artifacts:"

@@ -5,7 +5,7 @@ Reports duration ratio, log-band spectral corr/LSD, DTW cost, energy envelope
 corr, F0 contour stats (median F0, voiced fraction, semitone MAE, log-F0
 correlation), click score and shimmer. Pure Python (no numpy).
 """
-import sys, wave, struct, math
+import sys, wave, struct, math, bisect
 
 def read_wav(path):
     with wave.open(path, 'rb') as w:
@@ -84,21 +84,51 @@ def resample_frames(fr, target):
         out.append([fr[a][j] * (1 - w) + fr[b][j] * w for j in range(len(fr[0]))])
     return out
 
-def dtw_cost(a, b, max_dim=None):
+def dtw_alignment(a, b, max_dim=800):
+    """Return normalized DTW cost and the monotone path in original frame indices."""
+    original_n, original_m = len(a), len(b)
+    if not original_n or not original_m:
+        return None, []
+    if max_dim and max(original_n, original_m) > max_dim:
+        scale = max_dim / max(original_n, original_m)
+        a = resample_frames(a, max(1, round(original_n * scale)))
+        b = resample_frames(b, max(1, round(original_m * scale)))
     n = len(a); m = len(b)
-    if n == 0 or m == 0: return 0.0
     d = len(a[0])
     INF = 1e18
     prev = [INF] * (m + 1); prev[0] = 0.0
+    back = [bytearray(m) for _ in range(n)]
     for i in range(1, n + 1):
         cur = [INF] * (m + 1)
         ai = a[i - 1]
         for j in range(1, m + 1):
             bj = b[j - 1]
             dist = sum((ai[k] - bj[k]) ** 2 for k in range(d)) / d
-            cur[j] = dist + min(prev[j], cur[j - 1], prev[j - 1])
+            # Prefer a diagonal step on equal costs.
+            if prev[j - 1] <= prev[j] and prev[j - 1] <= cur[j - 1]:
+                base, step = prev[j - 1], 0
+            elif prev[j] <= cur[j - 1]:
+                base, step = prev[j], 1
+            else:
+                base, step = cur[j - 1], 2
+            cur[j] = dist + base
+            back[i - 1][j - 1] = step
         prev = cur
-    return prev[m] / (n + m)
+    path = []
+    i, j = n - 1, m - 1
+    while i >= 0 and j >= 0:
+        path.append((round(i * (original_n - 1) / max(1, n - 1)),
+                     round(j * (original_m - 1) / max(1, m - 1))))
+        step = back[i][j]
+        if step != 2:
+            i -= 1
+        if step != 1:
+            j -= 1
+    path.reverse()
+    return prev[m] / (n + m), path
+
+def dtw_cost(a, b, max_dim=None):
+    return dtw_alignment(a, b, max_dim)[0]
 
 def env(x, frame=512, hop=256):
     if len(x) < frame: return []
@@ -150,7 +180,7 @@ def f0_track(x, sr=22050, fmin=70.0, fmax=500.0):
             out.append((st * 4 + win * 2, 0.0, max(0.0, best)))
     return out
 
-def f0_metrics(fa, fb):
+def f0_metrics(fa, fb, aligned_indices=None):
     va = [(t, f) for t, f, c in fa if f > 0]
     vb = [(t, f) for t, f, c in fb if f > 0]
     ma = sorted(f for _, f in va)[len(va) // 2] if va else 0.0
@@ -158,10 +188,16 @@ def f0_metrics(fa, fb):
     # Align on the whole utterance timeline, excluding unvoiced frame pairs.
     # A missing/unvoiced pitch track cannot have a zero pitch error.
     n = min(len(fa), len(fb))
+    if aligned_indices is None:
+        aligned_indices = [
+            (round(i * (len(fa) - 1) / max(1, n - 1)),
+             round(i * (len(fb) - 1) / max(1, n - 1)))
+            for i in range(n)
+        ]
     paired = []
-    for i in range(n):
-        a = fa[round(i * (len(fa) - 1) / max(1, n - 1))][1]
-        b = fb[round(i * (len(fb) - 1) / max(1, n - 1))][1]
+    for i, j in aligned_indices:
+        a = fa[i][1]
+        b = fb[j][1]
         if a > 0 and b > 0:
             paired.append((math.log(a), math.log(b)))
     c = corr(*zip(*paired)) if len(paired) >= 2 else None
@@ -211,19 +247,43 @@ def evaluate(xa, xb, sr=22050):
     na = min(len(fa), len(fb))
     ra = resample_frames(fa, na); rb = resample_frames(fb, na)
     flata = [v for fr in ra for v in fr]; flatb = [v for fr in rb for v in fr]
-    lc = corr(flata, flatb)
-    lsd = math.sqrt(sum((flata[i] - flatb[i]) ** 2 for i in range(len(flata))) / max(1, len(flata)))
-    dtw = dtw_cost(ra, rb)
+    timeline_corr = corr(flata, flatb)
+    dtw, path = dtw_alignment(fa, fb)
+    aligned_a = [v for i, _ in path for v in fa[i]]
+    aligned_b = [v for _, j in path for v in fb[j]]
+    lc = corr(aligned_a, aligned_b)
+    lsd = math.sqrt(sum((a - b) ** 2 for a, b in zip(aligned_a, aligned_b)) / max(1, len(aligned_a)))
     ea = [[v] for v in env(xa)]; eb = [[v] for v in env(xb)]
     ne = min(len(ea), len(eb))
     ec = corr([v[0] for v in resample_frames(ea, ne)],
               [v[0] for v in resample_frames(eb, ne)])
     f0a = f0_track(xa, sr); f0b = f0_track(xb, sr)
-    fm = f0_metrics(f0a, f0b)
+    timeline_f0 = f0_metrics(f0a, f0b)
+    def nearest(track_times, sample):
+        i = bisect.bisect_left(track_times, sample)
+        if i >= len(track_times):
+            return len(track_times) - 1
+        if i > 0 and sample - track_times[i - 1] < track_times[i] - sample:
+            return i - 1
+        return i
+    pitch_path = []
+    if f0a and f0b:
+        ta = [t for t, _, _ in f0a]
+        tb = [t for t, _, _ in f0b]
+        for i, j in path:
+            # Spectral and F0 analysis use their own frame sizes and hops.
+            sa, sb = i * 256 + 256, j * 256 + 256
+            if not (ta[0] - 256 <= sa <= ta[-1] + 256 and tb[0] - 256 <= sb <= tb[-1] + 256):
+                continue
+            pair = nearest(ta, sa), nearest(tb, sb)
+            if not pitch_path or pair != pitch_path[-1]:
+                pitch_path.append(pair)
+    fm = f0_metrics(f0a, f0b, pitch_path)
     ca = click_metrics(xa); cb = click_metrics(xb)
     dr = len(xa) / len(xb) if xb else None
-    return dict(duration_ratio=dr, logband_corr=lc, lsd=lsd, dtw=dtw, env_corr=ec,
-                f0=fm, clicks_a=ca, clicks_b=cb, rms_a=rms(xa), rms_b=rms(xb),
+    return dict(duration_ratio=dr, logband_corr=lc, timeline_logband_corr=timeline_corr,
+                lsd=lsd, dtw=dtw, env_corr=ec, f0=fm, timeline_f0=timeline_f0,
+                clicks_a=ca, clicks_b=cb, rms_a=rms(xa), rms_b=rms(xb),
                 samples_a=len(xa), samples_b=len(xb))
 
 def compare(pa, pb, label=''):
@@ -232,7 +292,7 @@ def compare(pa, pb, label=''):
     fm, ca, cb = m['f0'], m['clicks_a'], m['clicks_b']
     fmt = lambda value, digits: f"{value:.{digits}f}" if value is not None else "n/a"
     dr, lc, lsd, dtw, ec = (m[k] for k in ('duration_ratio', 'logband_corr', 'lsd', 'dtw', 'env_corr'))
-    print(f"{label}: dur {len(xa)}/{len(xb)} ratio {fmt(dr, 3)} | logband corr {lc:.3f} LSD {lsd:.2f} DTW {dtw:.2f} | env {ec:.3f} | "
+    print(f"{label}: dur {len(xa)}/{len(xb)} ratio {fmt(dr, 3)} | logband aligned {lc:.3f} timeline {m['timeline_logband_corr']:.3f} LSD {lsd:.2f} DTW {dtw:.2f} | env {ec:.3f} | "
           f"F0 med {fm['median_a']:.0f}/{fm['median_b']:.0f}Hz corr {fmt(fm['f0_corr'], 3)} MAE {fmt(fm['f0_mae_st'], 1)}st voiced {fm['voiced_a']:.2f}/{fm['voiced_b']:.2f} | "
           f"clicks/k {ca['clicks_per_k']:.1f}/{cb['clicks_per_k']:.1f} peakdiff/rms {ca['peakdiff_rms']:.2f}/{cb['peakdiff_rms']:.2f} shimmer {ca['shimmer']:.2f}/{cb['shimmer']:.2f}")
     return m

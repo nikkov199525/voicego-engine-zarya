@@ -63,6 +63,18 @@ fn pronunciation_override_and_validation() {
 }
 
 #[test]
+fn invalid_overlay_does_not_apply_partial_changes() {
+    let mut dict = g2p::builtin_dictionary();
+    let before = raw_text("мама", &dict);
+    assert!(dict
+        .load_str("[stress]\nмама\t2\n[pronunciation]\nслово\tinvalid\n")
+        .is_err());
+    assert_eq!(raw_text("мама", &dict), before);
+    let missing = std::env::temp_dir().join(format!("zarya-missing-{}.tsv", std::process::id()));
+    assert!(dict.load_file(&missing).is_err());
+}
+
+#[test]
 fn overlay_directory_loading() {
     let dir = temp_dir("overlay");
     fs::write(dir.join("ru_stress.tsv"), "мама\t2\n").unwrap();

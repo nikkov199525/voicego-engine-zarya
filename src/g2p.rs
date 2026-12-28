@@ -39,6 +39,12 @@ pub struct Segment {
     pub exclaim: bool,
 }
 
+pub(crate) struct PlannedSegment {
+    pub segment: Segment,
+    /// True for phones from a Latin-script word, false for Russian and pauses.
+    pub english: Vec<bool>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DictEntry {
     pub stress: Option<usize>,
@@ -508,7 +514,11 @@ impl Dictionary {
     }
 
     pub fn load_str(&mut self, text: &str) -> Result<usize, String> {
-        self.load_typed_text(DictKind::Auto, text, "<dictionary>")
+        let mut staged = self.clone();
+        let count = staged.load_typed_text(DictKind::Auto, text, "<dictionary>")?;
+        staged.rebuild_stress_model();
+        *self = staged;
+        Ok(count)
     }
 
     /// Load a dictionary file or a directory of overlay files (`ru_stress.tsv`,
@@ -523,15 +533,18 @@ impl Dictionary {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let kind = dict_kind_from_name(name);
         let source = path.display().to_string();
-        let n = self.load_typed_text(kind, &text, &source)?;
-        self.rebuild_stress_model();
+        let mut staged = self.clone();
+        let n = staged.load_typed_text(kind, &text, &source)?;
+        staged.rebuild_stress_model();
+        *self = staged;
         Ok(n)
     }
 
     pub fn load_dir(&mut self, dir: &std::path::Path) -> Result<usize, String> {
         let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut files: Vec<(u8, String, std::path::PathBuf)> = Vec::new();
-        for entry in rd.filter_map(|e| e.ok()) {
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -553,15 +566,17 @@ impl Dictionary {
         }
         files.sort();
         let mut total = 0usize;
+        let mut staged = self.clone();
         for (_, _, path) in files {
             let text =
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let kind = dict_kind_from_name(name);
             let source = path.display().to_string();
-            total += self.load_typed_text(kind, &text, &source)?;
+            total += staged.load_typed_text(kind, &text, &source)?;
         }
-        self.rebuild_stress_model();
+        staged.rebuild_stress_model();
+        *self = staged;
         Ok(total)
     }
 }
@@ -2290,6 +2305,9 @@ fn is_obstruent_raw(c: char) -> bool {
             | 'C'
             | 'c'
             | 'Q'
+            | 'x'
+            | 'X'
+            | 'W'
     )
 }
 fn is_voiced_raw(c: char) -> bool {
@@ -2844,7 +2862,9 @@ fn expand_abbreviations(text: &str, dict: &Dictionary) -> String {
 #[derive(Clone, Debug)]
 enum TokKind {
     Word(String),
+    Measure(char),
     Digits(String),
+    Version(Vec<String>),
     Number {
         value: u64,
         suffix: Option<OrdSuffix>,
@@ -2879,7 +2899,12 @@ fn tok_surface(kind: &TokKind) -> Option<String> {
     }
 }
 
-fn parse_numeric_at(text: &str, pos: usize) -> (TokKind, usize) {
+fn parse_numeric_at(
+    text: &str,
+    pos: usize,
+    version_context: bool,
+    allow_date: bool,
+) -> (TokKind, usize) {
     let b = text.as_bytes();
     let mut p = pos;
     while p < b.len() && b[p].is_ascii_digit() {
@@ -2908,6 +2933,28 @@ fn parse_numeric_at(text: &str, pos: usize) -> (TokKind, usize) {
     let Ok(a_val) = a_str.parse::<u64>() else {
         return (TokKind::Digits(digits), p);
     };
+    if b.get(p) == Some(&b'.') {
+        let mut end = p;
+        let mut components = vec![a_str.to_string()];
+        while b.get(end) == Some(&b'.') && b.get(end + 1).is_some_and(|c| c.is_ascii_digit()) {
+            end += 1;
+            let start = end;
+            while b.get(end).is_some_and(|c| c.is_ascii_digit()) {
+                end += 1;
+            }
+            components.push(text[start..end].to_string());
+        }
+        let date_like = components.len() == 3
+            && a_str.len() <= 2
+            && (1..=31).contains(&a_val)
+            && components[1]
+                .parse::<u32>()
+                .is_ok_and(|m| (1..=12).contains(&m))
+            && matches!(components[2].len(), 2 | 4);
+        if components.len() >= 2 && version_context || components.len() >= 3 && !date_like {
+            return (TokKind::Version(components), end);
+        }
+    }
     // Clock: H:MM or H:MM:SS (validated ranges; otherwise punctuation wins).
     if p + 1 < b.len() && b[p] == b':' && b[p + 1].is_ascii_digit() {
         let m_start = p + 1;
@@ -2964,7 +3011,8 @@ fn parse_numeric_at(text: &str, pos: usize) -> (TokKind, usize) {
                     r += 1;
                 }
                 let c_str = &text[c_start..r];
-                if a_str.len() <= 2
+                if allow_date
+                    && a_str.len() <= 2
                     && b_str.len() <= 2
                     && (1..=31).contains(&a_val)
                     && (1..=12).contains(&b_val)
@@ -2991,7 +3039,9 @@ fn parse_numeric_at(text: &str, pos: usize) -> (TokKind, usize) {
                 }
             }
             // Dot date without year: only unambiguous DD.MM form.
-            if a_str.len() == 2
+            if allow_date
+                && !text[q..].starts_with(['%', '₽', '$', '€', '£', '¥'])
+                && a_str.len() == 2
                 && b_str.len() == 2
                 && (1..=31).contains(&a_val)
                 && (1..=12).contains(&b_val)
@@ -3034,6 +3084,9 @@ fn parse_numeric_at(text: &str, pos: usize) -> (TokKind, usize) {
             );
         }
     }
+    if a_str.len() > 1 && a_str.starts_with('0') {
+        return (TokKind::Digits(digits), p);
+    }
     (
         TokKind::Number {
             value: a_val,
@@ -3045,6 +3098,13 @@ fn parse_numeric_at(text: &str, pos: usize) -> (TokKind, usize) {
 
 /// Convert normalized text into synthesis segments.
 pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
+    plan_segments(text, dict)
+        .into_iter()
+        .map(|p| p.segment)
+        .collect()
+}
+
+pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment> {
     let mut visible = text
         .chars()
         .filter(|&c| !matches!(c, '\u{fe0e}' | '\u{fe0f}'));
@@ -3057,7 +3117,7 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
     };
     let text = normalize_text(text);
     let text = expand_abbreviations(&text, dict);
-    let mut segments: Vec<Segment> = Vec::new();
+    let mut segments: Vec<PlannedSegment> = Vec::new();
     let mut tokens: Vec<Tok> = Vec::new();
 
     fn build_segment(
@@ -3066,8 +3126,20 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
         trailing_ms: u32,
         question: bool,
         exclaim: bool,
-    ) -> Segment {
+    ) -> PlannedSegment {
         let mut items: Vec<TargetItem> = Vec::new();
+        let mut english = Vec::new();
+        let english_only = tokens
+            .iter()
+            .filter(|t| {
+                matches!(&t.kind,
+            TokKind::Word(w) if w.bytes().any(|b| b.is_ascii_alphabetic()))
+            })
+            .count()
+            >= 2
+            && !tokens
+                .iter()
+                .any(|t| matches!(&t.kind, TokKind::Word(w) if w.chars().any(is_cyrillic_letter)));
         let ntok = tokens.len();
         for idx in 0..ntok {
             let kind = tokens[idx].kind.clone();
@@ -3093,10 +3165,75 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
             let mut expanded: Vec<String> = Vec::new();
             match kind {
                 TokKind::Word(w) => expanded.push(w),
+                TokKind::Measure(symbol) => {
+                    let value = match idx.checked_sub(1).map(|p| &tokens[p].kind) {
+                        Some(TokKind::Number { value, .. }) => *value,
+                        Some(TokKind::Decimal { .. }) => 2,
+                        _ => 1,
+                    };
+                    if english_only {
+                        let (one, many) = match symbol {
+                            '%' => ("percent", "percent"),
+                            '₽' => ("ruble", "rubles"),
+                            '$' => ("dollar", "dollars"),
+                            '€' => ("euro", "euros"),
+                            '£' => ("pound", "pounds"),
+                            _ => ("yen", "yen"),
+                        };
+                        expanded.push(if value == 1 { one } else { many }.into());
+                    } else {
+                        let (key, one, few, many) = match symbol {
+                            '%' => ("percent", "процент", "процента", "процентов"),
+                            '₽' => ("ruble", "рубль", "рубля", "рублей"),
+                            '$' => ("dollar", "доллар", "доллара", "долларов"),
+                            '€' => ("euro", "евро", "евро", "евро"),
+                            '£' => ("pound", "фунт", "фунта", "фунтов"),
+                            _ => ("yen", "иена", "иены", "иен"),
+                        };
+                        expanded.push(scale_word(dict, key, value, one, few, many));
+                    }
+                }
                 TokKind::Digits(digits) => {
                     for d in digits.bytes() {
-                        expanded.push(units_word(dict, (d - b'0') as u32, false));
+                        if english_only {
+                            expanded.extend(crate::english::number_words((d - b'0') as u64));
+                        } else {
+                            expanded.push(units_word(dict, (d - b'0') as u32, false));
+                        }
                     }
+                }
+                TokKind::Version(components) => {
+                    for (i, value) in components.iter().enumerate() {
+                        if i > 0 {
+                            expanded.push(if english_only {
+                                "point".into()
+                            } else {
+                                "точка".into()
+                            });
+                        }
+                        if let Ok(number) = value.parse::<u64>() {
+                            if english_only {
+                                expanded.extend(crate::english::number_words(number));
+                            } else {
+                                expanded.extend(number_to_words(dict, number, None, false));
+                            }
+                        } else {
+                            for d in value.bytes() {
+                                if english_only {
+                                    expanded
+                                        .extend(crate::english::number_words((d - b'0') as u64));
+                                } else {
+                                    expanded.push(units_word(dict, (d - b'0') as u32, false));
+                                }
+                            }
+                        }
+                    }
+                }
+                TokKind::Number {
+                    value,
+                    suffix: None,
+                } if english_only => {
+                    expanded.extend(crate::english::number_words(value));
                 }
                 TokKind::Number { value, suffix } => {
                     let dated_year = (1000..=9999).contains(&value)
@@ -3118,6 +3255,15 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                     let fem = ends_feminine_noun(next_word.as_deref(), value);
                     expanded.extend(number_to_words(dict, value, ordinal, fem));
                 }
+                TokKind::Clock { h, m, s } if english_only => {
+                    expanded.extend(crate::english::number_words(h as u64));
+                    for field in std::iter::once(m).chain(s) {
+                        if field < 10 {
+                            expanded.push("oh".into());
+                        }
+                        expanded.extend(crate::english::number_words(field as u64));
+                    }
+                }
                 TokKind::Clock { h, m, s } if matches!(prev_word.as_deref(), Some("в" | "во")) =>
                 {
                     expanded.extend(number_to_words(dict, h as u64, None, false));
@@ -3129,9 +3275,37 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                     }
                 }
                 TokKind::Clock { h, m, s } => clock_words(dict, h, m, s, &mut expanded),
+                TokKind::Date { day, month, year } if english_only => {
+                    const MONTHS: [&str; 12] = [
+                        "january",
+                        "february",
+                        "march",
+                        "april",
+                        "may",
+                        "june",
+                        "july",
+                        "august",
+                        "september",
+                        "october",
+                        "november",
+                        "december",
+                    ];
+                    expanded.push(MONTHS[(month - 1) as usize].into());
+                    expanded.extend(crate::english::number_words(day as u64));
+                    if let Some(year) = year {
+                        expanded.extend(crate::english::number_words(year as u64));
+                    }
+                }
                 TokKind::Date { day, month, year } => {
                     let form = date_day_form(prev_word.as_deref());
                     date_words(dict, day, month, year, form, &mut expanded);
+                }
+                TokKind::Decimal { int, frac } if english_only => {
+                    expanded.extend(crate::english::number_words(int));
+                    expanded.push("point".into());
+                    for d in frac.bytes() {
+                        expanded.extend(crate::english::number_words((d - b'0') as u64));
+                    }
                 }
                 TokKind::Decimal { int, frac } => decimal_words(dict, int, &frac, &mut expanded),
             }
@@ -3140,6 +3314,7 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                 let spell_abbreviation = w.len() > 1
                     && w.bytes().all(|b| b.is_ascii_alphabetic())
                     && (english_key == "ctrl"
+                        || (english_key == "org" && prev_surface.as_deref() == Some("точка"))
                         || (!dict.words.contains_key(&english_key)
                             && (w.bytes().all(|b| b.is_ascii_uppercase())
                                 || !english_key.bytes().any(|b| {
@@ -3147,8 +3322,9 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                                 }))));
                 if spell_abbreviation {
                     for (letter_index, letter) in w.chars().enumerate() {
-                        if letter_index > 0 {
-                            items.push(TargetItem::PauseMs(240));
+                        if letter_index > 0 && prev_surface.as_deref() != Some("точка") {
+                            items.push(TargetItem::PauseMs(140));
+                            english.push(false);
                         }
                         let name = crate::english::letter_name(letter);
                         let count = name.chars().count();
@@ -3157,7 +3333,12 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                                 sym: sym.to_string(),
                                 words_after: i + 1 == count,
                             }));
+                            english.push(true);
                         }
+                    }
+                    if next_surface.as_deref() == Some("плюс") {
+                        items.push(TargetItem::PauseMs(140));
+                        english.push(false);
                     }
                     continue;
                 }
@@ -3175,6 +3356,7 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                     prev_surface.as_deref()
                 };
                 let ph = word_to_phones_ctx(&w, dict, prev, next_surface.as_deref());
+                let latin = w.bytes().any(|b| b.is_ascii_alphabetic());
                 let n = ph.len();
                 for (pi, (sym, wb)) in ph.into_iter().enumerate() {
                     let last = pi + 1 == n;
@@ -3182,18 +3364,23 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                         sym,
                         words_after: wb && last,
                     }));
+                    english.push(latin);
                 }
             }
             if pause > 0 {
                 items.push(TargetItem::PauseMs(pause));
+                english.push(false);
             }
         }
         tokens.clear();
-        Segment {
-            items,
-            trailing_pause_ms: trailing_ms,
-            question,
-            exclaim,
+        PlannedSegment {
+            segment: Segment {
+                items,
+                trailing_pause_ms: trailing_ms,
+                question,
+                exclaim,
+            },
+            english,
         }
     }
 
@@ -3202,7 +3389,9 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
     while i < bytes.len() {
         let c = text[i..].chars().next().unwrap();
         if c.is_ascii_digit() {
-            let (kind, next) = parse_numeric_at(&text, i);
+            let version_context = tokens.last().is_some_and(|t| matches!(&t.kind,
+                TokKind::Word(w) if matches!(w.to_ascii_lowercase().as_str(), "версия" | "version" | "build" | "сборка" | "ip")));
+            let (kind, next) = parse_numeric_at(&text, i, version_context, true);
             tokens.push(Tok {
                 kind,
                 pause_after: 0,
@@ -3239,6 +3428,14 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                         .is_some_and(|c| c.is_ascii_alphabetic())
                 {
                     i += 1;
+                } else if is_latin
+                    && nc == '-'
+                    && text[i + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                {
+                    i += 1;
                 } else {
                     break;
                 }
@@ -3251,6 +3448,8 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
             continue;
         }
         i += c.len_utf8();
+        let before = text[..i - c.len_utf8()].chars().next_back();
+        let after = text[i..].chars().next();
         match c {
             '+' => {
                 tokens.push(Tok {
@@ -3258,23 +3457,91 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                     pause_after: 0,
                 });
             }
-            '%' => {
-                let value = match tokens.last().map(|t| &t.kind) {
-                    Some(TokKind::Number { value, .. }) => *value,
-                    _ => 5,
-                };
-                let word = scale_word(dict, "percent", value, "процент", "процента", "процентов");
+            '%' | '₽' | '$' | '€' | '£' | '¥' => {
+                let number_start = i + text[i..].len()
+                    - text[i..]
+                        .trim_start_matches([' ', '\u{a0}', '\u{202f}'])
+                        .len();
+                if c != '%'
+                    && !before.is_some_and(|p| p.is_ascii_digit())
+                    && text
+                        .as_bytes()
+                        .get(number_start)
+                        .is_some_and(u8::is_ascii_digit)
+                {
+                    let (kind, next) = parse_numeric_at(&text, number_start, false, false);
+                    tokens.push(Tok {
+                        kind,
+                        pause_after: 0,
+                    });
+                    i = next;
+                }
                 tokens.push(Tok {
-                    kind: TokKind::Word(word),
+                    kind: TokKind::Measure(c),
                     pause_after: 0,
                 });
+            }
+            '-' | '−'
+                if after.is_some_and(|n| n.is_ascii_digit())
+                    && before
+                        .map_or(true, |p| p.is_whitespace() || matches!(p, '(' | '=' | ':')) =>
+            {
+                tokens.push(Tok {
+                    kind: TokKind::Word("минус".into()),
+                    pause_after: 0,
+                });
+            }
+            ':' if matches!(after, Some('\\' | '/')) => {
+                if let Some(last) = tokens.last_mut() {
+                    last.pause_after = last.pause_after.max(140);
+                }
+            }
+            // In Windows paths, a backslash delimits components. Explicit
+            // character navigation still announces the full symbol name.
+            '\\' => {}
+            '@' if before.is_some_and(char::is_alphanumeric)
+                && after.is_some_and(char::is_alphanumeric) =>
+            {
+                if let Some(last) = tokens.last_mut() {
+                    last.pause_after = last.pause_after.max(140);
+                }
+                tokens.push(Tok {
+                    kind: TokKind::Word("эт".into()),
+                    pause_after: 140,
+                });
+            }
+            '@' | '/' | '_' | '#' | '=' | '*' | '&'
+                if before.is_some_and(|p| p.is_alphanumeric() || matches!(p, ':' | '\\' | '/'))
+                    || after.is_some_and(char::is_alphanumeric) =>
+            {
+                let name = match c {
+                    '@' => "собака".to_string(),
+                    '#' => "решётка".to_string(),
+                    '=' => "равно́".to_string(),
+                    _ => crate::characters::character_name(c),
+                };
+                for word in name.split_whitespace() {
+                    tokens.push(Tok {
+                        kind: TokKind::Word(word.into()),
+                        pause_after: 0,
+                    });
+                }
             }
             ',' | ';' | ':' => {
                 if let Some(last) = tokens.last_mut() {
                     last.pause_after = last.pause_after.max(140);
                 }
             }
-            '—' | '-' => {
+            '-' if before.is_some_and(char::is_alphabetic)
+                && after.is_some_and(char::is_alphabetic) => {}
+            '-' if before.is_some_and(char::is_alphabetic)
+                && after.is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                if let Some(last) = tokens.last_mut() {
+                    last.pause_after = last.pause_after.max(140);
+                }
+            }
+            '—' | '–' | '-' => {
                 if let Some(last) = tokens.last_mut() {
                     last.pause_after = last.pause_after.max(260);
                 }
@@ -3282,7 +3549,7 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
             '.' if text[..i - 1]
                 .chars()
                 .next_back()
-                .is_some_and(|p| p.is_ascii_alphabetic())
+                .is_some_and(|p| p.is_ascii_alphanumeric())
                 && text[i..]
                     .chars()
                     .next()
@@ -3306,7 +3573,7 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
                     let question = c == '?';
                     let exclaim = c == '!';
                     let seg = build_segment(&mut tokens, dict, 650, question, exclaim);
-                    if !seg.items.is_empty() {
+                    if !seg.segment.items.is_empty() {
                         segments.push(seg);
                     }
                 }
@@ -3314,9 +3581,17 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
             '\n' | '\r' => {
                 if !tokens.is_empty() {
                     let seg = build_segment(&mut tokens, dict, 500, false, false);
-                    if !seg.items.is_empty() {
+                    if !seg.segment.items.is_empty() {
                         segments.push(seg);
                     }
+                }
+            }
+            c if c.is_alphabetic() || matches!(c as u32, 0x1f000..=0x1faff | 0x2600..=0x27bf) => {
+                for word in crate::characters::character_name(c).split_whitespace() {
+                    tokens.push(Tok {
+                        kind: TokKind::Word(word.into()),
+                        pause_after: 0,
+                    });
                 }
             }
             _ => {}
@@ -3324,7 +3599,7 @@ pub fn text_to_segments(text: &str, dict: &Dictionary) -> Vec<Segment> {
     }
     if !tokens.is_empty() {
         let seg = build_segment(&mut tokens, dict, 0, false, false);
-        if !seg.items.is_empty() {
+        if !seg.segment.items.is_empty() {
             segments.push(seg);
         }
     }

@@ -588,11 +588,12 @@ pub fn formant_warp(buf: &mut [i16], sr: u32, scale: f32) {
     const CUTOFF: usize = 40;
     const HALF: usize = N / 2;
 
-    let plan = FftPlan::new(N);
-    let mut window = vec![0f32; N];
-    for (i, w) in window.iter_mut().enumerate() {
-        *w = 0.5 - 0.5 * (2.0 * PI * i as f32 / N as f32).cos();
-    }
+    static PLAN: OnceLock<FftPlan> = OnceLock::new();
+    static WINDOW: OnceLock<[f32; N]> = OnceLock::new();
+    let plan = PLAN.get_or_init(|| FftPlan::new(N));
+    let window = WINDOW.get_or_init(|| {
+        std::array::from_fn(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / N as f32).cos())
+    });
     let xlen = buf.len();
     let pad = N;
     let plen = xlen + 2 * pad;

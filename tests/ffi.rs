@@ -462,7 +462,14 @@ fn presets_persona_overrides_and_legacy_params() {
             jobs: 1,
             reserved: [0; 4],
         };
-        assert_eq!(std::mem::size_of::<LegacyParams>(), 64);
+        assert_eq!(
+            std::mem::size_of::<LegacyParams>(),
+            if cfg!(target_pointer_width = "64") {
+                64
+            } else {
+                52
+            }
+        );
         let (rc, legacy_pcm) = synth_with_params(
             eng,
             &text,
@@ -473,7 +480,7 @@ fn presets_persona_overrides_and_legacy_params() {
         // Partial sizes between legacy and current are rejected.
         let mut partial = zarya_tts_params::zeroed_pub();
         zarya_tts_params_init(&mut partial);
-        partial.struct_size = 68;
+        partial.struct_size = std::mem::size_of::<LegacyParams>() as u32 + 4;
         let mut bad_stream = std::ptr::null_mut();
         assert_eq!(
             zarya_tts_stream_new(eng, &partial, &mut bad_stream),

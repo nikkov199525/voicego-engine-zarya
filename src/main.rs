@@ -3,7 +3,6 @@ use std::env;
 use std::fs::File;
 use std::io::Write;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use zarya_tts::g2p;
@@ -12,7 +11,12 @@ use zarya_tts::style;
 use zarya_tts::synth::{SynthEngine, SynthError, SynthParams};
 
 fn write_wav(path: &str, samples: &[i16], sr: u32) -> Result<(), String> {
-    let data_len = (samples.len() * 2) as u32;
+    let data_len = samples
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n <= u32::MAX - 36)
+        .ok_or("PCM is too large for RIFF/WAV")?;
     let mut f = File::create(path).map_err(|e| format!("create {path}: {e}"))?;
     f.write_all(b"RIFF").map_err(|e| e.to_string())?;
     f.write_all(&(36 + data_len).to_le_bytes())
@@ -42,75 +46,17 @@ fn write_wav(path: &str, samples: &[i16], sr: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn cli_dictionary(dict_path: Option<&str>) -> g2p::Dictionary {
+fn cli_dictionary(dict_path: Option<&str>) -> Result<g2p::Dictionary, String> {
     let mut dict = g2p::builtin_dictionary();
-    if let Some(dp) = dict_path {
-        if !dp.is_empty() {
-            let p = std::path::Path::new(dp);
-            if p.exists() {
-                if let Err(e) = dict.load_file(p) {
-                    eprintln!("dictionary error: {e}");
-                } else {
-                    dict.rebuild_stress_model();
-                }
-            }
+    if let Ok(path) = std::env::var("ZARYA_DICT_DIR") {
+        if !path.is_empty() {
+            dict.load_file(std::path::Path::new(&path))?;
         }
     }
-    dict
-}
-
-fn print_phones(text: &str, dict_path: Option<&str>) {
-    let dict = cli_dictionary(dict_path);
-    let segs = g2p::text_to_segments(text, &dict);
-    for (si, seg) in segs.iter().enumerate() {
-        let mut out = String::new();
-        let mut cur: Vec<char> = Vec::new();
-        let mut first = true;
-        let flush = |cur: &mut Vec<char>, out: &mut String, first: &mut bool| {
-            if cur.is_empty() {
-                return;
-            }
-            g2p::apply_voicing_chars(cur);
-            if !*first {
-                out.push('|');
-            }
-            *first = false;
-            out.push('#');
-            for &c in cur.iter() {
-                out.push(c);
-            }
-            out.push('#');
-            cur.clear();
-        };
-        for item in &seg.items {
-            match item {
-                g2p::TargetItem::Phone(tp) => {
-                    if tp.sym != "#" && !tp.sym.is_empty() {
-                        if let Some(c) = tp.sym.chars().next() {
-                            cur.push(c);
-                        }
-                    }
-                }
-                g2p::TargetItem::PauseMs(_) => flush(&mut cur, &mut out, &mut first),
-            }
-        }
-        flush(&mut cur, &mut out, &mut first);
-        println!(
-            "{si}: {out}{}",
-            if seg.question {
-                " ?"
-            } else if seg.exclaim {
-                " !"
-            } else {
-                ""
-            }
-        );
+    if let Some(path) = dict_path.filter(|p| !p.is_empty()) {
+        dict.load_file(std::path::Path::new(path))?;
     }
-}
-
-fn dump_plan_cli(text: &str, dict_path: Option<&str>) {
-    let dict = cli_dictionary(dict_path);
-    print!("{}", zarya_tts::synth::dump_plan(text, &dict));
+    Ok(dict)
 }
 
 fn main() -> ExitCode {
@@ -129,6 +75,63 @@ fn main() -> ExitCode {
     let mut jobs = 1usize;
     let mut i = 1usize;
     while i < args.len() {
+        let flag = args[i].as_str();
+        if matches!(
+            flag,
+            "--pack"
+                | "--voice"
+                | "-v"
+                | "--text"
+                | "-t"
+                | "--text-file"
+                | "--out"
+                | "-o"
+                | "--dict"
+                | "--preset"
+                | "--persona"
+                | "--pitch-semitones"
+                | "--formant"
+                | "--eq-low"
+                | "--eq-presence"
+                | "--eq-high"
+                | "--breath-db"
+                | "--pause-scale"
+                | "--rate"
+                | "--pitch"
+                | "--tone"
+                | "--volume"
+                | "--chunk"
+                | "--jobs"
+                | "--cancel-chunks"
+        ) && i + 1 == args.len()
+        {
+            eprintln!("{flag} requires a value");
+            return ExitCode::from(2);
+        }
+        if matches!(
+            flag,
+            "--pitch-semitones"
+                | "--formant"
+                | "--eq-low"
+                | "--eq-presence"
+                | "--eq-high"
+                | "--breath-db"
+                | "--pause-scale"
+                | "--rate"
+                | "--pitch"
+                | "--tone"
+                | "--volume"
+        ) && !args[i + 1].parse::<f32>().is_ok_and(f32::is_finite)
+        {
+            eprintln!("invalid numerical value for {flag}: {}", args[i + 1]);
+            return ExitCode::from(2);
+        }
+        if matches!(flag, "--chunk" | "--jobs" | "--cancel-chunks")
+            && args[i + 1].parse::<usize>().is_err()
+        {
+            eprintln!("invalid integer value for {flag}: {}", args[i + 1]);
+            return ExitCode::from(2);
+        }
         match args[i].as_str() {
             "--pack" => {
                 i += 1;
@@ -329,12 +332,20 @@ fn main() -> ExitCode {
     if spell {
         text = zarya_tts::characters::spell_text(&text);
     }
-    if print_phon {
-        print_phones(&text, params.dict_path.as_deref());
-        return ExitCode::SUCCESS;
-    }
-    if dump_plan {
-        dump_plan_cli(&text, params.dict_path.as_deref());
+    if print_phon || dump_plan {
+        let dict = match cli_dictionary(params.dict_path.as_deref()) {
+            Ok(dict) => dict,
+            Err(error) => {
+                eprintln!("dictionary error: {error}");
+                return ExitCode::from(2);
+            }
+        };
+        if print_phon {
+            print!("{}", zarya_tts::synth::print_phones(&text, &dict));
+        }
+        if dump_plan {
+            print!("{}", zarya_tts::synth::dump_plan(&text, &dict));
+        }
         return ExitCode::SUCCESS;
     }
     let t_open = Instant::now();
@@ -358,7 +369,9 @@ fn main() -> ExitCode {
     let mut first_cb_ms: Option<f64> = None;
     let mut first_cb_samples = 0usize;
     let mut cancelled = false;
-    let result = if jobs > 1 && !stream_report {
+    let result = if cancel_chunks == Some(0) {
+        Err(SynthError::Cancelled)
+    } else if jobs > 1 && !stream_report && cancel_chunks.is_none() {
         match engine.synthesize_parallel(&text, &params) {
             Ok(v) => {
                 pcm = v;
@@ -367,21 +380,17 @@ fn main() -> ExitCode {
             Err(e) => Err(e),
         }
     } else {
-        let cancel_flag = AtomicBool::new(false);
-        let _ = &cancel_flag;
         let res = engine.synthesize_with(&text, &params, None, |chunk| {
             callbacks += 1;
             if first_cb_ms.is_none() {
                 first_cb_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                 first_cb_samples = chunk.len();
             }
-            if let Some(n) = cancel_chunks {
-                if callbacks > n {
-                    cancelled = true;
-                    return false;
-                }
-            }
             pcm.extend_from_slice(chunk);
+            if cancel_chunks.is_some_and(|n| callbacks >= n) {
+                cancelled = true;
+                return false;
+            }
             true
         });
         if cancelled {

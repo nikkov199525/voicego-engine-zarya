@@ -410,6 +410,57 @@ pub fn time_scale_into(x: &[i16], sr: u32, rate: f32, out: &mut Vec<i16>) {
     }
 }
 
+/// Remove isolated sample discontinuities while preserving ordinary
+/// consonant transients and voiced waveform cycles.
+pub fn smooth_impulses(buf: &mut [i16]) {
+    if buf.len() < 12 {
+        return;
+    }
+    let rms = (buf.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / buf.len() as f64).sqrt();
+    let threshold = (0.9 * rms).max(900.0);
+    let mut i = 5;
+    while i + 5 < buf.len() {
+        let diff = (buf[i] as i32 - buf[i - 1] as i32).abs() as f64;
+        if diff > threshold {
+            let neighbouring = (i - 4..=i + 4)
+                .filter(|&j| j != i)
+                .map(|j| (buf[j] as i32 - buf[j - 1] as i32).abs() as f64)
+                .sum::<f64>()
+                / 8.0;
+            if diff > 4.0 * (neighbouring + 1.0) {
+                let a = buf[i - 3] as f32;
+                let b = buf[i + 3] as f32;
+                for j in 1..6 {
+                    let t = j as f32 / 6.0;
+                    let gain = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                    buf[i - 3 + j] = (a * (1.0 - gain) + b * gain).round() as i16;
+                }
+                i += 5;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Bring the PCM to zero at a real utterance boundary to avoid a click when
+/// it starts or ends immediately on an audio device.
+pub fn fade_edges(buf: &mut [i16], sr: u32, fade_in: bool, fade_out: bool) {
+    let n = (sr as usize * 3 / 1000).min(buf.len() / 2);
+    if n < 2 {
+        return;
+    }
+    for i in 0..n {
+        let t = i as f32 / (n - 1) as f32;
+        let gain = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+        if fade_in {
+            buf[i] = (buf[i] as f32 * gain).round() as i16;
+        }
+        if fade_out {
+            let j = buf.len() - 1 - i;
+            buf[j] = (buf[j] as f32 * gain).round() as i16;
+        }
+    }
+}
 /// Apply a time-varying pitch multiplier `factor(time_sec)` using TD-PSOLA.
 /// Duration is preserved; returns the shaped buffer (reuses `sc` buffers).
 pub fn apply_pitch_contour<F: Fn(f64) -> f32>(
@@ -695,5 +746,17 @@ mod tests {
                 "rate {rate}: {measured} Hz"
             );
         }
+    }
+
+    #[test]
+    fn isolated_impulse_is_smoothed_and_edges_end_at_zero() {
+        let mut buf = vec![1000i16; 400];
+        buf[200] = 26000;
+        smooth_impulses(&mut buf);
+        assert!(buf.iter().all(|&s| s == 1000));
+        fade_edges(&mut buf, 22050, true, true);
+        assert_eq!(buf[0], 0);
+        assert_eq!(*buf.last().unwrap(), 0);
+        assert_eq!(buf[200], 1000);
     }
 }
