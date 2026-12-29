@@ -1,10 +1,9 @@
 //! Pitch-synchronous concatenation and TD-PSOLA pitch contour shaping.
 //!
 //! Unit halves from the same recorded unit are concatenated sample-exactly.
-//! Different units are joined with period-aligned overlap-add: the incoming
-//! segment is phase-aligned to the outgoing tail by normalized correlation and
-//! blended with a COLA crossfade (linear when phases correlate, equal-power
-//! otherwise). Sentence-level pitch contours are applied with TD-PSOLA:
+//! Voiced joins use a phase search and a crossfade spanning nearly two
+//! cycles. Noise and stop releases use a short overlap without prediction.
+//! Pitch adjustments use TD-PSOLA.
 //! Hann-windowed source epochs are placed on the target epoch grid and the
 //! window weights are normalized, so duration is preserved while F0 follows
 //! the requested contour.
@@ -16,6 +15,7 @@ pub struct JoinScratch {
     weights: Vec<f32>,
     mixed: Vec<i16>,
     adjusted: Vec<i16>,
+    splice: Vec<f32>,
 }
 
 #[derive(Default)]
@@ -318,12 +318,17 @@ fn period_and_confidence(slice: &[i16], sr: u32) -> (f32, f32) {
         return (default, 0.0);
     }
     let lag_min = (sr as usize / 500).max(1);
-    let lag_max = (sr as usize / 100).min(n - 8);
+    let lag_max = (sr as usize / 100).min(n * 3 / 5);
     if lag_max <= lag_min {
         return (default, 0.0);
     }
-    let mut best_lag = 80usize;
+    let energy = slice.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>();
+    if energy < n as f32 * 64.0f32.powi(2) {
+        return (default, 0.0);
+    }
+    let mut best_lag = lag_min;
     let mut best_c = -1f32;
+    let mut best_score = f32::NEG_INFINITY;
     for lag in lag_min..=lag_max {
         let mut c = 0f32;
         let mut e0 = 0f32;
@@ -337,12 +342,174 @@ fn period_and_confidence(slice: &[i16], sr: u32) -> (f32, f32) {
         }
         let denom = (e0 * e1).sqrt();
         let nc = if denom > 1e-6 { c / denom } else { 0.0 };
-        if nc > best_c {
+        // The second or third pitch multiple can correlate slightly better
+        // on a short edge. Prefer the shortest competitive period.
+        let score = nc - 0.12 * lag as f32 / lag_max as f32;
+        if score > best_score {
+            best_score = score;
             best_c = nc;
             best_lag = lag;
         }
     }
     (best_lag as f32, best_c)
+}
+
+// A transition to a stop can be periodic only next to the splice. If
+// the two full windows disagree, check the last and first two cycles
+// against the shorter estimate before classifying it as noise.
+fn local_period(x: &[i16], expected: usize, head: bool) -> Option<usize> {
+    let radius = expected / 6;
+    let length = expected.min(x.len() / 3);
+    let mut best = 0.62;
+    let mut period = None;
+    for lag in expected - radius..=(expected + radius).min(x.len() * 3 / 5) {
+        let start = if head { 0 } else { x.len() - length - lag };
+        let mut ea = 0.0;
+        let mut eb = 0.0;
+        let mut dot = 0.0;
+        for i in start..start + length {
+            let a = f32::from(x[i]);
+            let b = f32::from(x[i + lag]);
+            ea += a * a;
+            eb += b * b;
+            dot += a * b;
+        }
+        let floor = length as f32 * 80.0f32.powi(2);
+        let score = dot / ((ea + floor) * (eb + floor)).sqrt();
+        if score > best {
+            period = Some(lag);
+            best = score;
+        }
+    }
+    period
+}
+
+/// Predict less than one additional period at an edge, using samples
+/// belonging to this segment only. Taper into the prediction before
+/// the cut so a small pitch error does not create another hard splice.
+fn edge_cycles(x: &[i16], period: usize, pad: usize, reverse: bool, out: &mut Vec<i16>) {
+    let len = (2 * period).min(x.len());
+    let offset = out.len();
+    let at = |i: usize| if reverse { x[i] } else { x[x.len() - 1 - i] };
+    for d in (0..pad).rev() {
+        out.push(at(period - d - 1));
+    }
+    let blend = period / 3;
+    for i in 0..blend {
+        let w = (i + 1) as f32 / (blend + 1) as f32;
+        let w = w * w * (3.0 - 2.0 * w);
+        out.push((at(i + period) as f32 * (1.0 - w) + at(i) as f32 * w).round() as i16);
+    }
+    for i in blend..len {
+        out.push(at(i));
+    }
+    if !reverse {
+        out[offset..].reverse();
+    }
+}
+
+/// Retain the fade, phase offset and two cycles of level adjustment.
+/// This also bounds the writable part of a streaming sink after a callback.
+pub(crate) fn join_history(sr: u32) -> usize {
+    (sr.clamp(8000, 96000) as usize * 36 / 1000).max(640)
+}
+
+// Search across a whole cycle. Change the position of the splice while
+// keeping its width constant, including for nearly opposite phases.
+fn voiced_join(
+    out: &mut Vec<i16>,
+    seg: &[i16],
+    pa: usize,
+    pb: usize,
+    sr: u32,
+    sc: &mut JoinScratch,
+) {
+    let cycle = (pa + pb) / 2;
+    let half = pa.min(pb) * 9 / 10;
+    sc.adjusted.clear();
+    edge_cycles(out, pa, half, false, &mut sc.adjusted);
+    let len = sc.adjusted.len();
+    edge_cycles(seg, pb, half, true, &mut sc.adjusted);
+    let (a, b) = sc.adjusted.split_at(len);
+    let last = (cycle * 13 / 10)
+        .min(2 * (a.len().min(b.len()) - 2 * half))
+        .min(seg.len() / 2);
+    let aligned = |shift: usize| {
+        let start = a.len() - 2 * half - shift / 2;
+        let end = shift.div_ceil(2);
+        (&a[start..start + 2 * half], &b[end..end + 2 * half])
+    };
+    let mut best = 0;
+    let mut best_score = f32::NEG_INFINITY;
+    let mut corr = 0.0;
+    for k in 0..=last {
+        let (a, b) = aligned(k);
+        let mut ea = 0.0;
+        let mut eb = 0.0;
+        let mut ab = 0.0;
+        for (&x, &y) in a.iter().zip(b).step_by(2) {
+            let (x, y) = (x as f32, y as f32);
+            ea += x * x;
+            eb += y * y;
+            ab += x * y;
+        }
+        let c = ab / (ea * eb + 1.0).sqrt();
+        let score = c - 0.06 * (k as f32 / cycle as f32 - 0.62).abs();
+        if score > best_score {
+            best_score = score;
+            best = k;
+            corr = c;
+        }
+    }
+    let (x, y) = aligned(best);
+    let start = out.len() - half - best / 2;
+    let end = half + best.div_ceil(2);
+    let rms = |z: &[i16]| {
+        (z.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>() / z.len() as f32 + 128.0f32.powi(2))
+            .sqrt()
+    };
+    // Meet at the geometric mean of the local levels. Spread correction
+    // over the neighbouring periods on both sides to avoid a gain step.
+    let strength = (corr * 1.5).clamp(0.25, 1.0);
+    let ratio = 1.0 + ((rms(x) / rms(y)).sqrt().clamp(0.73, 1.38) - 1.0) * strength;
+    let gain_a = 1.0 / ratio;
+    let gain_b = ratio;
+    let width = 2 * half;
+    let left = start
+        .min(pa * 2)
+        .min(join_history(sr).saturating_sub(out.len() - start));
+    let right = (seg.len() - end).min(pb * 2);
+    let fade = |t: f32| 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+    sc.splice.clear();
+    for (i, s) in out[start - left..start].iter().enumerate() {
+        sc.splice
+            .push(f32::from(*s) * (1.0 + (gain_a - 1.0) * fade(i as f32 / left as f32)));
+    }
+    for i in 0..width {
+        let w = fade(i as f32 / (width - 1) as f32);
+        let gain = (1.0 - 2.0 * w * (1.0 - w) * (1.0 - corr.max(0.0)))
+            .sqrt()
+            .recip();
+        let mix = f32::from(x[i]) * (1.0 - w) * gain_a + f32::from(y[i]) * w * gain_b;
+        sc.splice.push(mix * gain);
+    }
+    for (i, &s) in seg[end..end + right].iter().enumerate() {
+        sc.splice
+            .push(f32::from(s) * (1.0 + (gain_b - 1.0) * fade(1.0 - i as f32 / right as f32)));
+    }
+    // Apply peak control before converting back to integer samples. The
+    // blend must never introduce a new peak above either adjacent recording.
+    let peak = out[start - left..]
+        .iter()
+        .chain(&seg[..end + right])
+        .map(|s| s.unsigned_abs())
+        .max()
+        .unwrap_or(0)
+        .clamp(1, 32767);
+    let offset = start - left;
+    out.resize(offset + sc.splice.len(), 0);
+    crate::style::write_pcm(&mut sc.splice, &mut out[offset..], sr, peak as f32);
+    out.extend_from_slice(&seg[end + right..]);
 }
 
 /// Join a selected unit segment into the output buffer.
@@ -355,99 +522,47 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
         out.extend_from_slice(seg);
         return;
     }
-    let tail = &out[out.len().saturating_sub(400)..];
-    let head = &seg[..seg.len().min(400)];
+    let analysis = (sr.clamp(8000, 96000) as usize * 18) / 1000;
+    let tail = &out[out.len().saturating_sub(analysis)..];
+    let head = &seg[..seg.len().min(analysis)];
     let (p_tail, tail_conf) = period_and_confidence(tail, sr);
     let (p_head, head_conf) = period_and_confidence(head, sr);
-    let periodic = tail_conf > 0.55 && head_conf > 0.55 && (p_tail / p_head - 1.0).abs() <= 0.5;
+    let periodic = tail_conf > 0.55
+        && head_conf > 0.55
+        && p_tail.min(p_head) >= 8.0
+        && p_tail.max(p_head) <= 1.42 * p_tail.min(p_head);
     let min_overlap = (sr as usize / 1000).max(4);
-    let ov = if periodic {
-        ((p_tail * 0.48).round() as usize).clamp(min_overlap, min_overlap * 3)
+    let periods = if periodic {
+        Some((p_tail as usize, p_head as usize))
+    } else if tail_conf.min(head_conf) > 0.35
+        && tail_conf.max(head_conf) > 0.72
+        && p_tail.min(p_head) >= 10.0
+    {
+        let guess = p_tail.min(p_head) as usize;
+        local_period(tail, guess, false)
+            .zip(local_period(head, guess, true))
+            .filter(|&(pa, pb)| pa.max(pb) <= sr as usize / 100)
     } else {
-        min_overlap
+        None
     };
-    let ov = ov.min(out.len() / 2).min(seg.len() / 2);
-    if ov < 4 {
-        out.extend_from_slice(seg);
+    if let Some((pa, pb)) = periods {
+        voiced_join(out, seg, pa, pb, sr, sc);
         return;
     }
-    // Find the incoming phase offset maximizing normalized correlation with
-    // the outgoing tail window.
+    let ov = min_overlap.min(out.len() / 2).min(seg.len() / 2);
     let tail_w = &out[out.len() - ov..];
-    let max_shift = if periodic {
-        (p_head as usize / 2)
-            .min(min_overlap * 2)
-            .min(seg.len() - ov)
-    } else {
-        0
-    };
-    let mut best_s = 0usize;
-    let mut best_c = -2f32;
-    for s in 0..=max_shift {
-        let win = &seg[s..s + ov];
-        let mut dot = 0f32;
-        let mut e0 = 0f32;
-        let mut e1 = 0f32;
-        for i in 0..ov {
-            let a = tail_w[i] as f32;
-            let b = win[i] as f32;
-            dot += a * b;
-            e0 += a * a;
-            e1 += b * b;
-        }
-        let denom = (e0 * e1).sqrt();
-        let c = if denom > 1e-6 { dot / denom } else { 0.0 };
-        if c > best_c {
-            best_c = c;
-            best_s = s;
-        }
+    let in_w = &seg[..ov];
+    let mut ea = 0.0;
+    let mut eb = 0.0;
+    let mut dot = 0.0;
+    for (&x, &y) in tail_w.iter().zip(in_w) {
+        let a = f32::from(x);
+        let b = f32::from(y);
+        ea += a * a;
+        eb += b * b;
+        dot += a * b;
     }
-    // Only skip into the incoming segment for a strongly periodic alignment;
-    // otherwise keep its onset intact (important for plosives/unvoiced starts).
-    if best_c < 0.55 {
-        best_s = 0;
-    }
-    let incoming = &seg[best_s..];
-    // Match the level of strongly correlated voiced cycles across unit
-    // boundaries. Release the correction over the following two periods so
-    // the incoming unit retains its own dynamics.
-    let incoming = if periodic && best_c > 0.65 {
-        let period = p_head.round() as usize;
-        let length = (ov + 2 * period).min(incoming.len());
-        let measure = period.min(out.len()).min(incoming.len());
-        let outgoing_energy: f32 = out[out.len() - measure..]
-            .iter()
-            .map(|&s| f32::from(s).powi(2))
-            .sum();
-        let incoming_energy: f32 = incoming[..measure]
-            .iter()
-            .map(|&s| f32::from(s).powi(2))
-            .sum();
-        let floor = measure as f32 * 128.0f32.powi(2);
-        let peak = incoming[..length]
-            .iter()
-            .map(|&s| f32::from(s).abs())
-            .fold(1.0, f32::max);
-        let join_peak = out[out.len() - measure..]
-            .iter()
-            .map(|&s| f32::from(s).abs())
-            .fold(peak, f32::max);
-        let gain = ((outgoing_energy + floor) / (incoming_energy + floor))
-            .sqrt()
-            .clamp(0.75, 1.33)
-            .min(join_peak.min(32767.0) / peak);
-        sc.adjusted.clear();
-        sc.adjusted.extend_from_slice(incoming);
-        for (i, sample) in sc.adjusted[..length].iter_mut().enumerate() {
-            let t = i.saturating_sub(ov) as f32 / (length - ov).max(1) as f32;
-            let fade = 0.5 + 0.5 * (std::f32::consts::PI * t).cos();
-            *sample = (f32::from(*sample) * (1.0 + (gain - 1.0) * fade)).round() as i16;
-        }
-        sc.adjusted.as_slice()
-    } else {
-        incoming
-    };
-    let in_w = &incoming[..ov];
+    let corr = (dot / (ea * eb + 1.0).sqrt()).clamp(0.0, 1.0);
     sc.weights.clear();
     sc.weights.reserve(ov);
     let denom = (ov - 1).max(1) as f32;
@@ -463,7 +578,7 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     simd::crossfade_i16(&mut sc.mixed, tail_w, in_w, &sc.weights);
     // A linear crossfade between unrelated waveforms loses up to 3 dB.
     // Restore the energy through the overlap while preserving both endpoints.
-    if best_c < 0.55 {
+    if corr < 0.95 {
         let peak = sc.mixed.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0) as f32;
         let input_peak = tail_w
             .iter()
@@ -473,13 +588,16 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
             .unwrap_or(0) as f32;
         let max_gain = (input_peak / peak.max(1.0)).max(1.0);
         for (sample, &w) in sc.mixed.iter_mut().zip(&sc.weights) {
-            let gain = (1.0 - 2.0 * w * (1.0 - w)).sqrt().recip().min(max_gain);
+            let gain = (1.0 - 2.0 * w * (1.0 - w) * (1.0 - corr))
+                .sqrt()
+                .recip()
+                .min(max_gain);
             *sample = (*sample as f32 * gain).round() as i16;
         }
     }
     out.truncate(start);
     out.extend_from_slice(&sc.mixed);
-    out.extend_from_slice(&incoming[ov..]);
+    out.extend_from_slice(&seg[ov..]);
 }
 
 /// Pitch-preserving waveform similarity overlap-add. The target length is
@@ -1079,6 +1197,76 @@ mod tests {
         assert!(out.len() > 3800);
         let peak = out.iter().map(|&x| (x as i32).abs()).max().unwrap_or(0);
         assert!(peak < 20000 && peak > 8000, "peak {peak}");
+    }
+
+    #[test]
+    fn pitch_estimator_prefers_one_cycle_over_an_alternating_pair() {
+        let mut x = sine(400, 245.0, 22050.0);
+        for (i, s) in x.iter_mut().enumerate() {
+            if i % 180 < 90 {
+                *s = (*s as f32 * 0.88) as i16;
+            }
+        }
+        assert!((estimate_period(&x, 22050) - 90.0).abs() <= 1.0);
+        assert_eq!(period_and_confidence(&[2; 400], 22050).1, 0.0);
+    }
+
+    #[test]
+    fn joins_keep_cycle_energy_for_every_incoming_phase() {
+        let mut sc = JoinScratch::default();
+        let sr = 22050;
+        let period = 105;
+        let wave = sine(period * 13, 210.0, sr as f32);
+        let energy = |x: &[i16]| x.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>();
+        let original = energy(&wave[..period]);
+        for phase in 0..period {
+            let mut out = wave[..12 * period].to_vec();
+            let incoming = &wave[phase..phase + 12 * period];
+            join_segment(&mut out, incoming, sr, false, &mut sc);
+            assert!(out.len() >= 22 * period);
+            for win in out[9 * period..15 * period].windows(period).step_by(7) {
+                let ratio = energy(win) / original;
+                assert!(
+                    (0.93..1.07).contains(&ratio),
+                    "phase {phase}, ratio {ratio}"
+                );
+            }
+            assert!(out.iter().all(|s| s.unsigned_abs() <= 12000));
+        }
+    }
+
+    #[test]
+    fn changing_sample_rate_respects_stream_history_and_peak() {
+        let mut sc = JoinScratch::default();
+        for sr in [8000, 16000, 22050, 44100, 48000, 96000] {
+            let n = 2 * join_history(sr);
+            let mut x = sine(n, 105.0, sr as f32);
+            let before = x.clone();
+            let cut = n - join_history(sr);
+            let mut incoming = sine(n, 112.0, sr as f32);
+            for s in &mut incoming {
+                *s *= 2;
+            }
+            join_segment(&mut x, &incoming, sr, false, &mut sc);
+            assert_eq!(x[..cut], before[..cut]);
+            assert!(x.iter().all(|s| s.unsigned_abs() <= 24000));
+            assert!(x.ends_with(&incoming[cut..]));
+        }
+    }
+
+    #[test]
+    fn paired_samples_and_unvoiced_releases_survive_the_join() {
+        let mut scratch = JoinScratch::default();
+        let release = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18000, -17000, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut x = vec![0; 400];
+        join_segment(&mut x, &release, 22050, false, &mut scratch);
+        assert!(x.ends_with(&release[12..]));
+        let mut original = x.clone();
+        original.extend_from_slice(&release);
+        join_segment(&mut x, &release, 22050, true, &mut scratch);
+        assert_eq!(x, original);
     }
 
     #[test]
