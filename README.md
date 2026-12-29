@@ -127,6 +127,15 @@ envelope reduces gain smoothly around loud peaks before rounding to PCM.
 
 ## Dictionaries
 
+The Russian voice reads digits, quantities and clock times in Russian even
+between English words. Isolated symbols use their full spoken names. In
+running text operators and units depend on their neighbors, so `5*2` and
+`*` use different readings.
+
+A voice pack may supply `extra_stress.tsv` beside `meta.tsv`. This optional
+file fills gaps in Russian stress without replacing existing pronunciations,
+homographs or user entries. See [the format](docs/DICTIONARIES.md).
+
 Built-in dictionaries live in `dicts/*.tsv` and are overlaid by
 `ZARYA_DICT_DIR`, then per-call `--dict PATH` /
 `SynthParams::dict_path` / `zarya_tts_params.dict_path`:
@@ -179,7 +188,7 @@ negative `ZARYA_TTS_ERR_*` codes with a thread-local message from
 | Module | Role |
 |---|---|
 | `src/g2p.rs` | Russian normalization, numbers/abbreviations, stress/homograph/pronunciation dictionaries, G2P to the 57-symbol raw phone alphabet, voicing assimilation |
-| `src/english.rs` | English numbers, initialisms and fallback pronunciation |
+| `src/english.rs` | English initialisms and fallback pronunciation |
 | `src/characters.rs` | Unicode character names and spelling mode |
 | `src/selector.rs` | unit candidate lookup scoring: fitted context duration target + candidate rank + splice/paired-half cost |
 | `src/psola.rs` | phase-aligned COLA unit joins and TD-PSOLA target-F0 shaping around the voice base F0 |

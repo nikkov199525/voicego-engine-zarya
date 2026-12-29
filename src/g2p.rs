@@ -46,6 +46,7 @@ pub(crate) struct PlannedSegment {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PhoneFeatures {
     pub english: bool,
+    pub initialism: bool,
     pub stressed: bool,
     pub spelled: Option<char>,
 }
@@ -91,6 +92,9 @@ fn is_known_phone(token: &str) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Dictionary {
     words: HashMap<String, DictEntry>,
+    // Voice-specific stress is only a fallback. It must not change the
+    // suffix model or the priority of explicit and contextual readings.
+    pack_stress: std::sync::Arc<HashMap<String, u8>>,
     homographs: HashMap<String, Vec<HomographRule>>,
     abbreviations: HashMap<String, String>,
     numbers: HashMap<String, Vec<String>>,
@@ -233,9 +237,14 @@ impl Dictionary {
     }
 
     pub fn stats(&self) -> DictionaryStats {
+        let additional = self
+            .pack_stress
+            .keys()
+            .filter(|w| !self.words.contains_key(*w))
+            .count();
         DictionaryStats {
-            words: self.words.len(),
-            stress: self.words.values().filter(|e| e.stress.is_some()).count(),
+            words: self.words.len() + additional,
+            stress: self.words.values().filter(|e| e.stress.is_some()).count() + additional,
             pronunciations: self.words.values().filter(|e| e.phones.is_some()).count(),
             homographs: self.homographs.values().map(|v| v.len()).sum(),
             abbreviations: self.abbreviations.len(),
@@ -524,6 +533,69 @@ impl Dictionary {
         staged.rebuild_stress_model();
         *self = staged;
         Ok(count)
+    }
+
+    /// Add optional stress hints from the external voice directory. The
+    /// file is independent of the built-in and user dictionaries. Parse it
+    /// completely before committing any changes.
+    pub fn merge_pack_stress(&mut self, pack: &std::path::Path) -> Result<usize, String> {
+        let path = pack.join("extra_stress.tsv");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let mut extra = HashMap::with_capacity(text.lines().count());
+        for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let invalid = || {
+                format!(
+                    "{}:{}: expected a Russian word and a valid stress ordinal",
+                    path.display(),
+                    i + 1
+                )
+            };
+            let (word, n) = line.split_once('\t').ok_or_else(invalid)?;
+            let word = word.to_lowercase();
+            let ordinal = n
+                .parse::<u8>()
+                .ok()
+                .and_then(|v| v.checked_sub(1))
+                .ok_or_else(invalid)?;
+            if !word.chars().all(is_cyrillic_letter)
+                || ordinal as usize >= word.chars().filter(|&c| is_vowel_char(c)).count()
+            {
+                return Err(invalid());
+            }
+            if self.words.contains_key(&word)
+                || self.homographs.contains_key(&word)
+                || self.abbreviations.contains_key(&word)
+                || self.pack_stress.contains_key(&word)
+                || word.contains('ё')
+            {
+                continue;
+            }
+            if extra
+                .insert(word, ordinal)
+                .is_some_and(|prev| prev != ordinal)
+            {
+                return Err(format!(
+                    "{}:{}: conflicting stress entries",
+                    path.display(),
+                    i + 1
+                ));
+            }
+        }
+        let added = extra.len();
+        if self.pack_stress.is_empty() {
+            self.pack_stress = std::sync::Arc::new(extra);
+        } else {
+            std::sync::Arc::make_mut(&mut self.pack_stress).extend(extra);
+        }
+        Ok(added)
     }
 
     /// Load a dictionary file or a directory of overlay files (`ru_stress.tsv`,
@@ -2151,6 +2223,38 @@ fn stress_of_word_ctx(
     if vpos.len() == 1 {
         return Some(0);
     }
+    if let Some(&stress) = dict.pack_stress.get(word) {
+        return Some(stress as usize);
+    }
+    // Keep the accent of -ировать in short participles, past forms and
+    // action nouns. This has to precede the general -ание rule.
+    if let Some((stem, ending)) = word.rsplit_once("ирова") {
+        if matches!(
+            ending,
+            "ть" | "ться"
+                | "л"
+                | "ла"
+                | "ло"
+                | "ли"
+                | "н"
+                | "на"
+                | "но"
+                | "ны"
+                | "нный"
+                | "нная"
+                | "нное"
+                | "нные"
+                | "ние"
+                | "ния"
+                | "нию"
+                | "нии"
+                | "нием"
+                | "ний"
+                | "ниях"
+        ) {
+            return Some(stem.chars().filter(|&c| is_vowel_char(c)).count());
+        }
+    }
     // Rule heuristics.
     if [
         "ение", "ание", "яние", "ения", "ания", "яния", "ении", "ании", "янии",
@@ -2161,28 +2265,6 @@ fn stress_of_word_ctx(
         // stress on the suffix vowel before -ние (е/а/я)
         let idx = vpos.len().saturating_sub(3);
         return Some(idx);
-    }
-    if word.ends_with("ированный")
-        || word.ends_with("ированы")
-        || word.ends_with("ировать")
-        || word.ends_with("ировал")
-    {
-        // find 'и' preceding "ровать" (vowel ordinal counting from chars)
-        let target = word
-            .char_indices()
-            .filter(|(_, c)| *c == 'и')
-            .last()
-            .map(|(bi, _)| {
-                chars[..word[..bi].chars().count()]
-                    .iter()
-                    .filter(|&&c| is_vowel_char(c))
-                    .count()
-            });
-        if let Some(t) = target {
-            if t < vpos.len() {
-                return Some(t);
-            }
-        }
     }
     // Suffix-based stress model learned from the embedded stress lexicon.
     let maxlen = 5.min(chars.len());
@@ -2296,6 +2378,7 @@ fn hard_e_in_loanword(word: &str, consonant_index: usize) -> bool {
                 || (word.starts_with("термин") && !word.starts_with("терминал"))
         }
         2 => [
+            "тире",
             "кафе",
             "интернет",
             "интерфейс",
@@ -3308,17 +3391,8 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
     ) -> PlannedSegment {
         let mut items: Vec<TargetItem> = Vec::new();
         let mut features = Vec::new();
-        let english_only = tokens
-            .iter()
-            .filter(|t| {
-                matches!(&t.kind,
-            TokKind::Word(w) if w.bytes().any(|b| b.is_ascii_alphabetic()))
-            })
-            .count()
-            >= 2
-            && !tokens
-                .iter()
-                .any(|t| matches!(&t.kind, TokKind::Word(w) if w.chars().any(is_cyrillic_letter)));
+        // A Latin word changes its own pronunciation, never the number
+        // grammar of the surrounding Russian voice.
         let ntok = tokens.len();
         // A series of letters has to be identified before voicing
         // assimilation: a final "в" in a list should sound like "вэ".
@@ -3415,6 +3489,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                                 spelled: Some(c),
                                 stressed: crate::selector::is_stressed_vowel_raw(sym),
                                 english: false,
+                                initialism: false,
                             });
                         }
                     } else if c == 'ы' {
@@ -3434,80 +3509,46 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                         Some(TokKind::Decimal { .. }) => 2,
                         _ => 1,
                     };
-                    if english_only {
-                        let (one, many) = match symbol {
-                            '%' => ("percent", "percent"),
-                            '₽' => ("ruble", "rubles"),
-                            '$' => ("dollar", "dollars"),
-                            '€' => ("euro", "euros"),
-                            '£' => ("pound", "pounds"),
-                            _ => ("yen", "yen"),
-                        };
-                        expanded.push(if value == 1 { one } else { many }.into());
-                    } else {
-                        let (key, one, few, many) = match symbol {
-                            '%' => ("percent", "процент", "процента", "процентов"),
-                            '₽' => ("ruble", "рубль", "рубля", "рублей"),
-                            '$' => ("dollar", "доллар", "доллара", "долларов"),
-                            '€' => ("euro", "евро", "евро", "евро"),
-                            '£' => ("pound", "фунт", "фунта", "фунтов"),
-                            _ => ("yen", "иена", "иены", "иен"),
-                        };
-                        expanded.push(scale_word(dict, key, value, one, few, many));
-                    }
+                    let (key, one, few, many) = match symbol {
+                        '%' => ("percent", "процент", "процента", "процентов"),
+                        '₽' => ("ruble", "рубль", "рубля", "рублей"),
+                        '$' => ("dollar", "доллар", "доллара", "долларов"),
+                        '€' => ("euro", "евро", "евро", "евро"),
+                        '£' => ("pound", "фунт", "фунта", "фунтов"),
+                        '°' => ("degree", "градус", "градуса", "градусов"),
+                        _ => ("yen", "иена", "иены", "иен"),
+                    };
+                    expanded.push(scale_word(dict, key, value, one, few, many));
                 }
                 TokKind::Digits(digits) => {
-                    for d in digits.bytes() {
-                        if english_only {
-                            expanded.extend(crate::english::number_words((d - b'0') as u64));
-                        } else {
-                            expanded.push(units_word(dict, (d - b'0') as u32, false));
-                        }
-                    }
+                    expanded.extend(
+                        digits
+                            .bytes()
+                            .map(|d| units_word(dict, (d - b'0') as u32, false)),
+                    );
                 }
                 TokKind::Version(components) => {
+                    let ip = prev_word
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("ip"));
                     for (i, value) in components.iter().enumerate() {
-                        // Russian version identifiers are spoken as a sequence
-                        // of components. IP addresses retain their separators.
-                        if i > 0
-                            && (english_only
-                                || prev_word
-                                    .as_deref()
-                                    .is_some_and(|s| s.eq_ignore_ascii_case("ip")))
-                        {
-                            expanded.push(if english_only {
-                                "point".into()
-                            } else {
-                                "точка".into()
-                            });
+                        if i > 0 && ip {
+                            expanded.push("точка".into());
                         }
                         if let Some(number) = value
                             .parse::<u64>()
                             .ok()
                             .filter(|_| value.len() == 1 || !value.starts_with('0'))
                         {
-                            if english_only {
-                                expanded.extend(crate::english::number_words(number));
-                            } else {
-                                expanded.extend(number_to_words(dict, number, None, false));
-                            }
+                            expanded.extend(number_to_words(dict, number, None, false));
                         } else {
-                            for d in value.bytes() {
-                                if english_only {
-                                    expanded
-                                        .extend(crate::english::number_words((d - b'0') as u64));
-                                } else {
-                                    expanded.push(units_word(dict, (d - b'0') as u32, false));
-                                }
-                            }
+                            expanded.extend(
+                                value
+                                    .bytes()
+                                    .map(|d| units_word(dict, (d - b'0') as u32, false)),
+                            );
                         }
                     }
-                }
-                TokKind::Number {
-                    value,
-                    suffix: None,
-                } if english_only => {
-                    expanded.extend(crate::english::number_words(value));
                 }
                 TokKind::Number { value, suffix } => {
                     let dated_year = (1000..=9999).contains(&value)
@@ -3529,22 +3570,17 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     let fem = ends_feminine_noun(next_word.as_deref(), value);
                     expanded.extend(number_to_words(dict, value, ordinal, fem));
                 }
-                TokKind::Clock { h, m, s } if english_only => {
-                    expanded.extend(crate::english::number_words(h as u64));
-                    for field in std::iter::once(m).chain(s) {
-                        if field < 10 {
-                            expanded.push("oh".into());
-                        }
-                        expanded.extend(crate::english::number_words(field as u64));
-                    }
-                }
                 TokKind::Clock { h, m, s }
                     if s.is_some()
-                        || matches!(prev_word.as_deref(), Some("в" | "во" | "сейчас")) =>
+                        || matches!(prev_word.as_deref(), Some("в" | "во" | "сейчас"))
+                        || prev_word.as_deref().is_some_and(|s| s.is_ascii()) =>
                 {
                     expanded.extend(number_to_words(dict, h as u64, None, false));
                     for field in std::iter::once(m).chain(s) {
-                        if s.is_some() || field < 10 {
+                        if s.is_some()
+                            || field < 10
+                            || prev_word.as_deref().is_some_and(|s| s.is_ascii())
+                        {
                             field_boundaries.push(expanded.len());
                         }
                         if field < 10 {
@@ -3554,37 +3590,9 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     }
                 }
                 TokKind::Clock { h, m, s } => clock_words(dict, h, m, s, &mut expanded),
-                TokKind::Date { day, month, year } if english_only => {
-                    const MONTHS: [&str; 12] = [
-                        "january",
-                        "february",
-                        "march",
-                        "april",
-                        "may",
-                        "june",
-                        "july",
-                        "august",
-                        "september",
-                        "october",
-                        "november",
-                        "december",
-                    ];
-                    expanded.push(MONTHS[(month - 1) as usize].into());
-                    expanded.extend(crate::english::number_words(day as u64));
-                    if let Some(year) = year {
-                        expanded.extend(crate::english::number_words(year as u64));
-                    }
-                }
                 TokKind::Date { day, month, year } => {
                     let form = date_day_form(prev_word.as_deref());
                     date_words(dict, day, month, year, form, &mut expanded);
-                }
-                TokKind::Decimal { int, frac } if english_only => {
-                    expanded.extend(crate::english::number_words(int));
-                    expanded.push("point".into());
-                    for d in frac.bytes() {
-                        expanded.extend(crate::english::number_words((d - b'0') as u64));
-                    }
                 }
                 TokKind::Decimal { int, frac } => decimal_words(dict, int, &frac, &mut expanded),
             }
@@ -3621,6 +3629,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                                 english: true,
                                 stressed: crate::selector::is_stressed_vowel_raw(sym),
                                 spelled: Some(letter.to_ascii_lowercase()),
+                                initialism: false,
                             });
                         }
                     }
@@ -3657,6 +3666,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 };
                 let ph = word_to_phones_ctx(&w, dict, previous_word, prev, next);
                 let latin = w.bytes().any(|b| b.is_ascii_alphabetic());
+                let initialism = matches!(english_key.as_str(), "nvda" | "cpu" | "gpu" | "usb");
                 let n = ph.len();
                 for (pi, (sym, stressed)) in ph.into_iter().enumerate() {
                     let last = pi + 1 == n;
@@ -3666,6 +3676,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     }));
                     features.push(PhoneFeatures {
                         english: latin,
+                        initialism,
                         stressed,
                         spelled: None,
                     });
@@ -3732,7 +3743,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 }
             }
             let version_context = tokens.last().is_some_and(|t| matches!(&t.kind,
-                TokKind::Word(w) if matches!(w.to_ascii_lowercase().as_str(), "версия" | "version" | "build" | "сборка" | "ip")));
+                TokKind::Word(w) if matches!(w.to_ascii_lowercase().as_str(), "версия" | "version" | "build" | "сборка" | "ip" | "usb" | "file" | "test" | "android" | "windows" | "python" | "chrome")));
             let (kind, next) = parse_numeric_at(&text, i, version_context, true);
             tokens.push(Tok {
                 kind,
@@ -3807,12 +3818,12 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     pause_after: 0,
                 });
             }
-            '%' | '₽' | '$' | '€' | '£' | '¥' => {
+            '%' | '₽' | '$' | '€' | '£' | '¥' | '°' => {
                 let number_start = i + text[i..].len()
                     - text[i..]
                         .trim_start_matches([' ', '\u{a0}', '\u{202f}'])
                         .len();
-                if c != '%'
+                if !matches!(c, '%' | '°')
                     && !before.is_some_and(|p| p.is_ascii_digit())
                     && text
                         .as_bytes()
@@ -3828,6 +3839,44 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 }
                 tokens.push(Tok {
                     kind: TokKind::Measure(c),
+                    pause_after: 0,
+                });
+                if c == '°' {
+                    let rest = text[i..].trim_start();
+                    if let Some(unit) = rest
+                        .chars()
+                        .next()
+                        .filter(|v| matches!(v, 'C' | 'c' | 'с' | 'С' | 'F' | 'f'))
+                    {
+                        let end = text.len() - rest.len() + unit.len_utf8();
+                        if !text[end..].starts_with(char::is_alphabetic) {
+                            let name = if matches!(unit, 'F' | 'f') {
+                                "фаренге́йту"
+                            } else {
+                                "це́льсию"
+                            };
+                            for word in ["по", name] {
+                                tokens.push(Tok {
+                                    kind: TokKind::Word(word.into()),
+                                    pause_after: 0,
+                                });
+                            }
+                            i = end;
+                        }
+                    }
+                }
+            }
+            '-' if before.is_some_and(char::is_whitespace)
+                && matches!(
+                    tokens.last().map(|t| &t.kind),
+                    Some(TokKind::Number { .. } | TokKind::Decimal { .. } | TokKind::Digits(_))
+                )
+                && text[i..]
+                    .trim_start()
+                    .starts_with(|ch: char| ch.is_ascii_digit()) =>
+            {
+                tokens.push(Tok {
+                    kind: TokKind::Word("минус".into()),
                     pause_after: 0,
                 });
             }
@@ -3848,6 +3897,16 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
             }
             // In Windows paths, a backslash delimits components. Explicit
             // character navigation still announces the full symbol name.
+            '\\' if before.map_or(true, char::is_whitespace)
+                && after.map_or(true, char::is_whitespace) =>
+            {
+                for word in crate::characters::character_name(c).split_whitespace() {
+                    tokens.push(Tok {
+                        kind: TokKind::Word(word.into()),
+                        pause_after: 0,
+                    });
+                }
+            }
             '\\' => {}
             '@' if before.is_some_and(char::is_alphanumeric)
                 && after.is_some_and(char::is_alphanumeric) =>
@@ -3860,15 +3919,52 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     pause_after: 140,
                 });
             }
-            '@' | '/' | '_' | '#' | '=' | '*' | '&'
-                if before.is_some_and(|p| p.is_alphanumeric() || matches!(p, ':' | '\\' | '/'))
-                    || after.is_some_and(char::is_alphanumeric) =>
-            {
+            '<' | '>' | '!' if after == Some('=') => {
+                i += 1;
+                let op = match c {
+                    '<' => '≤',
+                    '>' => '≥',
+                    _ => '≠',
+                };
+                for word in crate::characters::character_name(op).split_whitespace() {
+                    tokens.push(Tok {
+                        kind: TokKind::Word(word.into()),
+                        pause_after: 0,
+                    });
+                }
+            }
+            '@' | '&' | '=' | '№' | '≠' | '≤' | '≥' | '±' | '×' | '÷' | '−' | '§' | '‰' | '√'
+            | '←' | '→' | '↑' | '↓' | '•' | '¢' | '`' | '∞' | '<' | '>' | '*' | '/' | '#' | '_'
+            | '|' | '^' | '~' | '©' | '®' | '™' => {
+                let left_number = matches!(
+                    tokens.last().map(|t| &t.kind),
+                    Some(TokKind::Number { .. } | TokKind::Decimal { .. } | TokKind::Digits(_))
+                );
+                let right_number = text[i..]
+                    .trim_start()
+                    .starts_with(|ch: char| ch.is_ascii_digit());
+                let math = left_number && right_number;
                 let name = match c {
-                    '@' => "собака".to_string(),
-                    '#' => "решётка".to_string(),
-                    '=' => "равно́".to_string(),
-                    _ => crate::characters::character_name(c),
+                    '@' => "эт",
+                    '&' => "энд",
+                    '=' => "равно́",
+                    '№' => "но́мер",
+                    '#' => "решётка",
+                    '<' => "ме́ньше чем",
+                    '>' => "бо́льше чем",
+                    '×' => "умно́жить на",
+                    '*' if math => "умно́жить на",
+                    '÷' => "раздели́ть на",
+                    '/' if math => "раздели́ть на",
+                    '^' if math => "в сте́пени",
+                    _ => "",
+                };
+                let fallback;
+                let name = if name.is_empty() {
+                    fallback = crate::characters::character_name(c);
+                    fallback.as_str()
+                } else {
+                    name
                 };
                 for word in name.split_whitespace() {
                     tokens.push(Tok {
@@ -3907,6 +4003,22 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
             {
                 if let Some(last) = tokens.last_mut() {
                     last.pause_after = last.pause_after.max(140);
+                }
+                // Keep dots in e-mail addresses and file names. Domain
+                // labels in running text are separated by a short break.
+                let suffix = text[i..]
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .next()
+                    .unwrap_or_default();
+                if matches!(
+                    suffix.to_ascii_lowercase().as_str(),
+                    "org" | "com" | "net" | "ru" | "io" | "edu" | "gov"
+                ) && !text[..i]
+                    .split_whitespace()
+                    .next_back()
+                    .is_some_and(|s| s.contains('@'))
+                {
+                    continue;
                 }
                 tokens.push(Tok {
                     kind: TokKind::Word("точка".into()),

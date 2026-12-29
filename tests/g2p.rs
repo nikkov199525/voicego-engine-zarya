@@ -265,6 +265,9 @@ fn character_names_and_spell_mode() {
     assert_eq!(raw_one("ч"), "#QA#");
     assert_eq!(raw_one("е\u{308}"), raw_one("ё"));
     assert_eq!(raw_one("и\u{306}"), raw_one("й"));
+    for symbol in ["а", "ё", "Z", "8", "=", "!", "?", "❤\u{fe0f}"] {
+        assert_eq!(raw_one(&format!("  {symbol}  ")), raw_one(symbol));
+    }
     assert_eq!(raw_one("?"), raw_one("знак вопро́са"));
     assert_eq!(raw_one("^"), raw_one("циркумфле́кс"));
     assert_eq!(raw_one("$"), raw_one("знак до́ллара"));
@@ -273,6 +276,9 @@ fn character_names_and_spell_mode() {
     assert_eq!(raw_one("❤\u{fe0f}"), raw_one("се́рдце"));
     let spelling = zarya_tts::characters::spell_text("Б2?");
     assert_eq!(spelling, "бэ, два, знак вопро́са");
+    let spell = zarya_tts::characters::spell_text;
+    assert_eq!(spell("Е\u{308}и\u{306}а\u{301}❤\u{fe0f}"), spell("Ёйа❤"));
+    assert_eq!(spell("'’"), "апостро́ф, закрыва́ющий апостро́ф");
     assert!(raw_lines(&spelling).len() == 1);
 }
 
@@ -288,7 +294,8 @@ fn abbreviated_quantities_agree_with_their_numbers() {
         ("5 см.", "пять сантиметров"),
         ("см. рисунок", "смотри рисунок"),
         ("1,5 км", "1,5 километра"),
-        ("21 МБ", "двадцать один мегабайт"),
+        ("21 МБ", "двадцать один эм бэ"),
+        ("32МБ", "тридцать два эм бэ"),
         ("2 км/ч", "два километра в час"),
         ("1 ч. 2 мин.", "один час две минуты"),
         ("г. Москва, д. 5", "город Москва, дом пять"),
@@ -386,12 +393,74 @@ fn technical_names_and_numbers_stay_in_one_phrase() {
     assert_eq!(raw_one("в 12:00"), raw_one("в двенадцать, ноль ноль"));
     assert_eq!(raw_one("01:05:07"), raw_one("один, ноль пять, ноль семь"));
     assert_eq!(raw_one("Формат PDF"), raw_one("Формат P, D, F"));
-    assert_eq!(raw_one("Open 15 files"), raw_one("Open fifteen files"));
+    assert_eq!(raw_one("Open 15 files"), raw_one("Open пятнадцать files"));
     assert_eq!(raw_one("Цена $15"), raw_one("Цена 15 долларов"));
     assert_eq!(raw_one("Цена 15$"), raw_one("Цена 15 долларов"));
-    assert_eq!(raw_one("Pay $15 now"), raw_one("Pay fifteen dollars now"));
+    assert_eq!(
+        raw_one("Pay $15 now"),
+        raw_one("Pay пятнадцать долларов now")
+    );
     assert_eq!(
         raw_one("Save 15% today"),
-        raw_one("Save fifteen percent today")
+        raw_one("Save пятнадцать процентов today")
     );
+}
+
+#[test]
+fn derived_forms_keep_stress_on_the_verbal_suffix() {
+    for (word, explicit) in [
+        ("запланирована", "заплани́рована"),
+        ("скопирована", "скопи́рована"),
+        ("запрограммировано", "запрограмми́ровано"),
+        ("протестировали", "протести́ровали"),
+        ("архивирование", "архиви́рование"),
+    ] {
+        assert_eq!(raw_one(word), raw_one(explicit), "{word}");
+    }
+}
+
+#[test]
+fn numerals_keep_the_voice_language_across_latin_words() {
+    for (input, spoken) in [
+        ("Page 1 of 5", "Page один of пять"),
+        ("read 007 now", "read ноль ноль семь now"),
+        ("Press F12 now", "Press F двенадцать now"),
+        ("Open version 2.0.5 now", "Open version два ноль пять now"),
+        ("Read 2,5 now", "Read две целых пять десятых now"),
+        ("The time is 12:45", "The time is двенадцать, сорок пять"),
+        ("Save 1% now", "Save один процент now"),
+        ("Open 2 files и 5 папок", "Open два files и пять папок"),
+    ] {
+        assert_eq!(raw_lines(input), raw_lines(spoken), "{input}");
+    }
+}
+
+#[test]
+fn symbols_with_spaces_and_math_operators_are_spoken() {
+    for (input, spoken) in [
+        ("Альфа & Бета", "Альфа энд Бета"),
+        ("Hello @ world", "Hello эт world"),
+        ("№ 42", "но́мер сорок два"),
+        ("5 + 2 = 7", "пять плюс два равно́ семь"),
+        ("5 - 2 = 3", "пять минус два равно́ три"),
+        ("5 − 2", "пять минус два"),
+        ("5 <= 7", "5 ≤ 7"),
+        ("6>=3", "6 ≥ 3"),
+        ("7!=2", "семь не равно́ два"),
+        ("строка → конец", "строка стре́лка впра́во конец"),
+        ("Знак \\", "Знак обра́тный слэш"),
+        ("$12", "двенадцать долларов"),
+        ("\u{20bd}25", "двадцать пять рублей"),
+        ("5*2", "пять умно́жить на два"),
+        ("2 < 5", "два ме́ньше чем пять"),
+        ("30°C", "тридцать градусов по це́льсию"),
+        ("21°", "двадцать один градус"),
+        ("5 °С", "пять градусов по це́льсию"),
+        ("3 °север", "три градуса север"),
+        ("a_b", "a подчёркивание b"),
+    ] {
+        assert_eq!(raw_lines(input), raw_lines(spoken), "{input}");
+    }
+    assert_ne!(raw_one("test.org"), raw_one("test точка org"));
+    assert!(raw_one("user@test.org").contains("toQk"));
 }

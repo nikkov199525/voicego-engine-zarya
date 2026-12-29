@@ -8,12 +8,26 @@ by key; new words are appended. Built-in files live in `dicts/`:
 | File | Purpose | Entries |
 |---|---|---:|
 | `ru_stress.tsv` | word stress lexicon | 4,039 |
-| `ru_stress_overlay.tsv` | common additions/fixes | 153 |
-| `ru_homographs.tsv` | context-sensitive stress rules | 241 |
-| `ru_abbreviations.tsv` | abbreviation expansions | 61 |
-| `ru_numbers.tsv` | Russian number forms | 109 |
-| `ru_pronunciation.tsv` | whole-word raw-phone exceptions | 8 |
-| `en_pronunciation.tsv` | English raw-phone pronunciation exceptions | 287 |
+| `ru_stress_overlay.tsv` | common additions/fixes | 1,172 |
+| `ru_homographs.tsv` | context-sensitive stress rules | 261 |
+| `ru_abbreviations.tsv` | abbreviation expansions | 69 |
+| `ru_numbers.tsv` | Russian number forms | 129 |
+| `ru_pronunciation.tsv` | whole-word raw-phone exceptions | 56 |
+| `en_pronunciation.tsv` | English raw-phone pronunciation exceptions | 714 |
+| `en_stress.tsv` | primary accents in English phone sequences | 220 |
+
+## Optional stress hints in a voice pack
+
+Place `extra_stress.tsv` beside the voice's `meta.tsv`. Each UTF-8 data line
+contains a Russian word, a tab and a 1-based vowel ordinal. Blank lines and
+lines beginning with `#` are ignored. Invalid ordinals and conflicting new
+entries fail the load with a line number. No partial changes are applied.
+
+The engine and `--dump-plan --pack PATH` load these hints automatically.
+Existing words, abbreviations, homographs and words with ё are protected.
+Explicit accents and user dictionaries take precedence. Hints apply only to
+the listed forms and do not retrain the suffix model. Without the file the
+engine uses its regular dictionaries and fallback rules.
 
 ## Formats
 

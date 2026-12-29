@@ -107,6 +107,30 @@ fn character_navigation_and_long_continuous_stream() {
 }
 
 #[test]
+fn navigation_alphabet_and_symbols_have_audible_bounded_pcm() {
+    let Some(eng) = engine() else { return };
+    let symbols = (' '..='~')
+        .chain('А'..='я')
+        .chain("ёЁ₽€£№§…—±÷×√≤≥≠∞°©®™‰απ✓•❤🙂\t\n\r\0".chars());
+    for (rate, pitch) in [(1.0, 1.0), (1.48, 0.5)] {
+        let params = SynthParams {
+            rate,
+            pitch,
+            ..SynthParams::low_latency()
+        };
+        for ch in symbols.clone() {
+            let pcm = eng.synthesize_vec(&ch.to_string(), &params).unwrap();
+            let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            let active = pcm.iter().filter(|s| s.unsigned_abs() > 200).count();
+            assert!(
+                (500..=24000).contains(&peak) && active > 80,
+                "{ch:?} rate={rate} pitch={pitch} peak={peak} active={active}"
+            );
+        }
+    }
+}
+
+#[test]
 fn isolated_names_preserve_volume_and_tempo_controls() {
     let Some(eng) = engine() else { return };
     for symbol in [

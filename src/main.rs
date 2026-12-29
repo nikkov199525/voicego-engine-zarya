@@ -46,8 +46,11 @@ fn write_wav(path: &str, samples: &[i16], sr: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn cli_dictionary(dict_path: Option<&str>) -> Result<g2p::Dictionary, String> {
+fn cli_dictionary(pack: Option<&str>, dict_path: Option<&str>) -> Result<g2p::Dictionary, String> {
     let mut dict = g2p::builtin_dictionary();
+    if let Some(pack) = pack {
+        dict.merge_pack_stress(std::path::Path::new(pack))?;
+    }
     if let Ok(path) = std::env::var("ZARYA_DICT_DIR") {
         if !path.is_empty() {
             dict.load_file(std::path::Path::new(&path))?;
@@ -333,7 +336,7 @@ fn main() -> ExitCode {
         text = zarya_tts::characters::spell_text(&text);
     }
     if print_phon || dump_plan {
-        let dict = match cli_dictionary(params.dict_path.as_deref()) {
+        let dict = match cli_dictionary(pack.as_deref(), params.dict_path.as_deref()) {
             Ok(dict) => dict,
             Err(error) => {
                 eprintln!("dictionary error: {error}");

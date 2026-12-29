@@ -361,6 +361,8 @@ impl SynthEngine {
         }
         let pack = VoicePack::open(pack_dir, samples, offset, length)?;
         let mut dict = g2p::builtin_dictionary();
+        dict.merge_pack_stress(pack_dir)
+            .map_err(SynthError::Synth)?;
         if let Ok(dir) = std::env::var("ZARYA_DICT_DIR") {
             if !dir.is_empty() {
                 let p = PathBuf::from(&dir);
@@ -765,7 +767,10 @@ impl SynthEngine {
             .enumerate()
             .map(|(i, tri)| ph.duration(i, tri[0], tri[1], tri[2]))
             .collect();
-        let sequence = if ph.character_contour.is_none() && n >= 3 && u.join_tables().is_some() {
+        let sequence = if matches!(ph.character_contour, None | Some(CharacterContour::Other))
+            && n >= 3
+            && u.join_tables().is_some()
+        {
             let prosody = ph.pitch_plan(&durations);
             crate::path_selection::select(u, &raw, &durations, &prosody, cancel)
         } else {
@@ -922,6 +927,25 @@ impl SynthEngine {
                 stressed,
             });
         }
+        let stop_onset = matches!(
+            raw.get(1),
+            Some(b'p' | b'P' | b't' | b'T' | b'k' | b'K' | b'Q' | b'c')
+        );
+        if stop_onset && ph.left_context == '#' && !spans.is_empty() && emit_lead {
+            let start = spans[0].start;
+            let onset = spans[0].end;
+            let cut = stop_closure(&phrase[start..], onset - start, sr);
+            if cut > 0 {
+                phrase.drain(start..start + cut);
+                spans[0].end -= cut;
+                for span in &mut spans[1..] {
+                    span.start -= cut;
+                    span.end -= cut;
+                }
+                trimmed_closure += cut;
+                psola::fade_edges(&mut phrase[start..], sr, true, false);
+            }
+        }
         let trail_start = phrase.len();
         if ph.is_seg_end || ph.pause_ms.is_some() {
             self.append_boundary(&raw, false, &mut phrase, sc)?;
@@ -996,10 +1020,23 @@ impl SynthEngine {
                 &mut sc.group_shape,
             );
         }
+        // Avoid bringing a preceding voiced sound up to vowel level in a
+        // short letter name. The vowel carries the accent, then releases.
+        if letter && stop_onset {
+            if let Some(vowel) = spans.last().filter(|s| s.stressed) {
+                shape_letter(
+                    &mut sc.group_shape,
+                    speech_start,
+                    vowel.start,
+                    speech_end,
+                    sr,
+                );
+            }
+        }
         let mut rate = ph.rate(params.rate);
         let extension = if ph.short_word.is_some() {
             short_word_extension(&ph.chars, &spans, sr, ph.long_onset)
-        } else if letter {
+        } else if ph.character_contour.is_some() {
             trimmed_closure
         } else {
             0
@@ -1141,6 +1178,54 @@ impl SynthEngine {
         }
         Ok(())
     }
+}
+
+fn shape_letter(pcm: &mut [i16], start: usize, nucleus: usize, end: usize, sr: u32) {
+    let ramp = (sr as usize * 18 / 1000).max(1);
+    let vowel = end.saturating_sub(nucleus).max(1);
+    let begin = nucleus.saturating_sub(ramp);
+    for (i, sample) in pcm.iter_mut().enumerate().skip(start) {
+        let position = i.saturating_sub(nucleus) as f32 / vowel as f32;
+        let gain = if i < nucleus {
+            let t = (i.saturating_sub(begin) as f32 / ramp as f32).min(1.0);
+            0.48 + 0.52 * t * t * (3.0 - 2.0 * t)
+        } else {
+            let t = ((position - 0.32) / 0.68).clamp(0.0, 1.0);
+            1.0 - 0.52 * t * t * (3.0 - 2.0 * t)
+        };
+        *sample = (f32::from(*sample) * gain).round() as i16;
+    }
+}
+
+// A recording that begins partway through a stop can still contain the
+// previous vowel. Find the quiet closure preceding the release, retaining
+// a short lead-in. Never infer a cut from a lone transient or a rising edge.
+fn stop_closure(samples: &[i16], onset_len: usize, sr: u32) -> usize {
+    let frame = (sr as usize * 4 / 1000).max(1);
+    if onset_len < frame * 6 {
+        return 0;
+    }
+    // The release can straddle the join with the following vowel.
+    let onset = &samples[..samples.len().min(onset_len + 4 * frame)];
+    let energy = |block: &[i16]| {
+        block.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / block.len() as f64
+    };
+    let head = energy(&onset[..2 * frame]);
+    if head < 400.0 * 400.0 {
+        return 0;
+    }
+    let mut low = None;
+    for (i, chunk) in onset.chunks_exact(frame).enumerate().skip(2) {
+        let level = energy(chunk);
+        if i * frame < onset_len && level < (head * 0.06).min(320.0 * 320.0) {
+            low = Some(i);
+        } else if let Some(start) = low {
+            if level > (head * 0.12).min(520.0 * 520.0) {
+                return (start * frame).min(onset_len - 4 * frame);
+            }
+        }
+    }
+    0
 }
 
 #[derive(Clone, Debug)]
@@ -1348,6 +1433,19 @@ impl Phrase {
                 self.stress[pi],
             );
             // An early accented vowel carries the opening of the contour.
+            if self.short_word.is_none() && self.english_count == 0 {
+                // A fricative and the following diphthong both need room
+                // at the beginning of a group. Keep the final /ju/ audible.
+                if left == b'#' && cur == b'f' && right == b'a' {
+                    tgt = tgt.max(1400.0);
+                }
+                if pi <= 1 && cur == b'a' && right == b'j' && self.stress[pi] {
+                    tgt = tgt.max(1450.0);
+                }
+                if cur == b'U' && right == b'#' && self.stress[pi] {
+                    tgt = tgt.max(1550.0);
+                }
+            }
             if pi <= 1 && self.starts_word && self.stress[pi] && right != b'#' {
                 match cur {
                     b'o' => tgt = tgt.max(950.0),
@@ -1567,6 +1665,31 @@ fn phrase_seed(ph: &Phrase) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_letter_accent_tracks_the_vowel() {
+        let mut pcm = [1000; 128];
+        shape_letter(&mut pcm, 10, 40, 120, 1000);
+        assert_eq!(pcm[9], 1000);
+        assert!(pcm[10] < 600);
+        assert!(pcm[10..=40].windows(2).all(|p| p[0] <= p[1]));
+        assert_eq!(pcm[40], 1000);
+        assert!(pcm[40..].windows(2).all(|p| p[0] >= p[1]));
+        assert!(pcm[120] < 600);
+    }
+
+    #[test]
+    fn isolated_stops_keep_the_burst_and_drop_a_preceding_vowel() {
+        let mut samples = [1600; 48];
+        samples[12..32].fill(40);
+        assert_eq!(stop_closure(&samples, 48, 1000), 28);
+        assert_eq!(stop_closure(&samples, 32, 1000), 16);
+        assert_eq!(stop_closure(&samples[..32], 32, 1000), 0);
+        samples[..12].fill(40);
+        assert_eq!(stop_closure(&samples, 48, 1000), 0);
+        samples.fill(1600);
+        assert_eq!(stop_closure(&samples, 48, 1000), 0);
+    }
 
     #[test]
     fn terminal_accent_tracks_the_vowel_before_the_coda() {
@@ -1922,6 +2045,11 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                         && !ends[start..end - 1].contains(&true)
                 });
                 let (character_contour, articulation) = character_profile(symbol.or(letter));
+                // In a lexicalized initialism, the letter names share a beat.
+                // Scale by its share of the phrase to preserve surrounding text.
+                let initials = features[start..end].iter().filter(|f| f.initialism).count();
+                let articulation =
+                    articulation * (1.0 + 0.22 * initials as f32 / (end - start) as f32);
                 let short_word = if character_contour.is_none()
                     && segs.len() == 1
                     && nf == 1
