@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORM = ROOT / "platform"
 PACK_FILES = ("meta.tsv", "unitdb.dat", "samples.pcm")
 WINDOWS = {"x64": "x86_64-pc-windows-msvc", "x86": "i686-pc-windows-msvc"}
-VERSION = "1.2.8"
+VERSION = "1.2.9"
 
 
 def main():
