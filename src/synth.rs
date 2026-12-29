@@ -291,9 +291,22 @@ impl VoicePack {
         bytes: &mut Vec<u8>,
     ) -> Result<(), SynthError> {
         let rec = self.unitdb.rec(cid);
-        let sr = self.sample_rate as u64;
-        let s0 = (rec.start as u64 * sr + 5000) / 10000;
-        let s1 = ((rec.start as u64 + rec.dur as u64) * sr + 5000) / 10000;
+        self.fill_range(rec.start, rec.start + rec.dur, pcm, bytes)
+    }
+
+    fn sample_at(&self, tick: u32) -> u64 {
+        (u64::from(tick) * u64::from(self.sample_rate) + 5000) / 10000
+    }
+
+    fn fill_range(
+        &self,
+        start: u32,
+        end: u32,
+        pcm: &mut Vec<i16>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), SynthError> {
+        let s0 = self.sample_at(start);
+        let s1 = self.sample_at(end);
         let n = s1.saturating_sub(s0) as usize;
         pcm.clear();
         pcm.resize(n, 0);
@@ -767,7 +780,69 @@ impl SynthEngine {
             .enumerate()
             .map(|(i, tri)| ph.duration(i, tri[0], tri[1], tri[2]))
             .collect();
-        let sequence = if matches!(ph.character_contour, None | Some(CharacterContour::Other))
+        let recording = if ph.keep_padding() && u.join_tables().is_some() {
+            crate::path_selection::recording(u, &raw, &durations, cancel)
+        } else {
+            None
+        };
+        // A whole name already contains the onset and release. Keep a
+        // short guard either side and taper the actual voice, not only
+        // the outermost samples of the surrounding pause.
+        let guard = sr as usize * 132 / 1000;
+        // Initial affricates and stops before a glide may only have a
+        // usable release. A borrowed closure can bring in a previous vowel.
+        let release = if recording.is_none()
+            && letter
+            && u.join_tables().is_some()
+            && matches!((raw[1], raw[2]), (b'Q', b'A') | (b'k', b'j'))
+        {
+            crate::path_selection::initial_release(
+                u,
+                raw[1],
+                raw[2],
+                durations[0] as u32,
+                &mut sc.right_ids,
+            )
+        } else {
+            None
+        };
+        let natural = recording.is_some() || release.is_some();
+        if let Some(cid) = release {
+            phrase.truncate(guard);
+            self.pack
+                .fill_unit(cid, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+            let start = phrase.len();
+            psola::fade_edges(&mut sc.unit_pcm, sr, true, false);
+            phrase.extend_from_slice(&sc.unit_pcm);
+            previous_end = unbroken_end(cid);
+            spans.push(PhoneSpan {
+                start,
+                end: phrase.len(),
+                stressed: false,
+            });
+        } else if let Some(record) = &recording {
+            phrase.truncate(guard);
+            let origin = self.pack.sample_at(record.start);
+            let end = record.ends[n - 1];
+            self.pack
+                .fill_range(record.start, end, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+            psola::fade_edges(&mut sc.unit_pcm, sr, true, true);
+            let start = phrase.len();
+            psola::join_segment(&mut phrase, &sc.unit_pcm, sr, false, &mut sc.join);
+            let base = phrase.len().saturating_sub(sc.unit_pcm.len());
+            let mut cursor = start;
+            for (&tick, &stressed) in record.ends.iter().zip(&ph.stress) {
+                let end = cursor.max(base + (self.pack.sample_at(tick) - origin) as usize);
+                spans.push(PhoneSpan {
+                    start: cursor,
+                    end,
+                    stressed,
+                });
+                cursor = end;
+            }
+        }
+        let sequence = if !natural
+            && matches!(ph.character_contour, None | Some(CharacterContour::Other))
             && n >= 3
             && u.join_tables().is_some()
         {
@@ -776,7 +851,7 @@ impl SynthEngine {
         } else {
             None
         };
-        for pi in 0..n {
+        for pi in spans.len()..n {
             if let Some(c) = cancel {
                 if c.load(Ordering::Relaxed) {
                     sc.group = phrase;
@@ -825,7 +900,12 @@ impl SynthEngine {
                     Some(path[pi])
                 } else {
                     sc.sel.preferred_start = previous_end;
+                    // An unvoiced release can lead into a quiet vowel.
+                    // Across a glide the sustained level still matters.
+                    let after_release =
+                        release.is_some() && pi == 1 && selector::is_vowel_raw(cur as char);
                     let held_sound = letter
+                        && !after_release
                         && (selector::is_vowel_raw(cur as char)
                             || matches!(cur, b'm' | b'n' | b'l' | b'L' | b'j'));
                     let alternatives = selector::half_candidates(
@@ -833,7 +913,7 @@ impl SynthEngine {
                         &sc.left_ids,
                         &sc.right_ids,
                         tgt,
-                        0.06,
+                        if after_release { 0.01 } else { 0.06 },
                         0.55,
                         0.04,
                         if held_sound { 18 } else { 6 },
@@ -931,7 +1011,7 @@ impl SynthEngine {
             raw.get(1),
             Some(b'p' | b'P' | b't' | b'T' | b'k' | b'K' | b'Q' | b'c')
         );
-        if stop_onset && ph.left_context == '#' && !spans.is_empty() && emit_lead {
+        if !natural && stop_onset && ph.left_context == '#' && !spans.is_empty() && emit_lead {
             let start = spans[0].start;
             let onset = spans[0].end;
             let cut = stop_closure(&phrase[start..], onset - start, sr);
@@ -949,6 +1029,9 @@ impl SynthEngine {
         let trail_start = phrase.len();
         if ph.is_seg_end || ph.pause_ms.is_some() {
             self.append_boundary(&raw, false, &mut phrase, sc)?;
+            if natural {
+                phrase.truncate(trail_start + guard);
+            }
         }
         let trail_len = phrase.len() - trail_start;
         let speech_start = spans.first().map(|s| s.start).unwrap_or(0);
@@ -991,7 +1074,7 @@ impl SynthEngine {
         if std::env::var_os("ZARYA_NO_PSOLA").is_some() {
             sc.group_shape.clear();
             sc.group_shape.extend_from_slice(&sc.group);
-        } else if sequence.is_some() {
+        } else if sequence.is_some() || natural {
             psola::shift_pitch_into(
                 &sc.group,
                 sr,
@@ -1022,7 +1105,7 @@ impl SynthEngine {
         }
         // Avoid bringing a preceding voiced sound up to vowel level in a
         // short letter name. The vowel carries the accent, then releases.
-        if letter && stop_onset {
+        if !natural && letter && stop_onset {
             if let Some(vowel) = spans.last().filter(|s| s.stressed) {
                 shape_letter(
                     &mut sc.group_shape,
@@ -1033,8 +1116,16 @@ impl SynthEngine {
                 );
             }
         }
-        let mut rate = ph.rate(params.rate);
-        let extension = if ph.short_word.is_some() {
+        let mut rate = if natural {
+            // Compensate for the short attack lost when speeding up a
+            // single syllable, without lengthening the boundary guards.
+            params.rate - 0.032 * ((params.rate - 1.0) / 0.48).clamp(0.0, 1.0)
+        } else {
+            ph.rate(params.rate)
+        };
+        let extension = if natural {
+            0
+        } else if ph.short_word.is_some() {
             short_word_extension(&ph.chars, &spans, sr, ph.long_onset)
         } else if ph.character_contour.is_some() {
             trimmed_closure
@@ -1071,10 +1162,14 @@ impl SynthEngine {
                 .sum::<f64>();
             (energy / sc.group_shape.len().max(1) as f64).sqrt() as f32
         };
-        let level_adjustment = if let Some(kind) = ph.character_contour {
+        let level_adjustment = if natural && ph.character_contour.is_some() {
+            self.pack.character_gain
+        } else if let Some(kind) = ph.character_contour {
             // Compensate for recording-level differences before user volume.
             let target = match kind {
                 CharacterContour::OpenLetter | CharacterContour::HighLetter => 10500.0,
+                // An unstressed liquid tail spreads the energy across both phones.
+                CharacterContour::LowLetter if ph.chars.last() == Some(&'L') => 8350.0,
                 CharacterContour::LowLetter => 7000.0,
                 CharacterContour::Digit | CharacterContour::RisingDigit => 8500.0,
                 CharacterContour::Other => 7000.0,
@@ -1084,23 +1179,26 @@ impl SynthEngine {
                 .powf(0.90)
                 .clamp(0.65, 3.5);
             self.pack.character_gain * correction
-        } else if sequence.is_some() && self.pack.name == "sonya" {
-            if ph.short_word.is_some() {
+        } else if (sequence.is_some() || natural) && self.pack.name == "sonya" {
+            if ph.short_word.is_some() && !natural {
                 // A single short word can draw all its voiced energy from
                 // one unusually quiet recording. Use one gain for the word.
-                (3100.0 / rms().max(1.0)).powf(0.7).clamp(0.88, 2.4)
+                1.18 * (3100.0 / rms().max(1.0)).powf(0.28).clamp(0.85, 1.45)
             } else {
                 1.18
             }
         } else {
             1.0
         };
-        style::apply_output_at_rate(
-            &mut sc.group_shape,
-            params.volume.max(1.0) * self.pack.output_gain * level_adjustment,
-            params.tone,
-            sr,
-        );
+        let gain = params.volume.max(1.0) * self.pack.output_gain * level_adjustment;
+        if self.pack.name == "sonya"
+            && params.tone == 0.0
+            && (sequence.is_some() || natural || letter)
+        {
+            style::speech_output(&mut sc.group_shape, gain, sr);
+        } else {
+            style::apply_output_at_rate(&mut sc.group_shape, gain, params.tone, sr);
+        }
         psola::smooth_impulses(&mut sc.group_shape);
         psola::fade_edges(
             &mut sc.group_shape,
@@ -1431,6 +1529,27 @@ impl Phrase {
             match (left, cur, right) {
                 (b'k', b'j', b'U') => tgt = 200.0,
                 (b'j', b'U', b'#') => tgt = 2200.0,
+                _ => {}
+            }
+        }
+        if matches!(
+            self.character_contour,
+            Some(
+                CharacterContour::OpenLetter
+                    | CharacterContour::HighLetter
+                    | CharacterContour::LowLetter
+            )
+        ) {
+            match (left, cur, right) {
+                (b'#', b'Q', b'A') => tgt = 740.0,
+                (b'Q', b'A', b'#') => tgt = 1580.0,
+                (b'#', b'k', b'j') => tgt = 600.0,
+                (b'p', b'E', b'#') => tgt = 2200.0,
+                (b'#', b'i', b'#') => tgt = 1950.0,
+                (b'#', b'j', b'e') => tgt = 1350.0,
+                (b'#', b'E', b's') => tgt = 1750.0,
+                (b'E', b's', b'#') => tgt = 2550.0,
+                (b'#', b'E', b'l') | (b'E', b'l', b'#') => tgt = 1400.0,
                 _ => {}
             }
         }
