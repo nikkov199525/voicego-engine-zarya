@@ -102,6 +102,16 @@ for file in (map(Path, sys.argv[1:]) if sys.argv[1:] else (ROOT / "dist").glob("
                 assert done.wait(10)
                 return bytes(synth._player.data)
 
+            for sequence in ([char_mode, "и"], ["Здравствуйте"], ["Выполнение команды"]):
+                synth.volume = 100
+                full = memoryview(render(sequence)).cast("h")
+                synth.volume = 50
+                half = memoryview(render(sequence)).cast("h")
+                assert len(full) == len(half) and any(half)
+                assert all(abs(a - 2 * b) <= 1 for a, b in zip(full, half))
+                assert max(map(abs, full)) <= 21000
+            synth.volume = 100
+
             title = "Выбор синтезатора"
             role = "диалог"
             phrase = render([title + " " + role])
