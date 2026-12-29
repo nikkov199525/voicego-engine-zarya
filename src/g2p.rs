@@ -2284,26 +2284,33 @@ fn consonant_raw(c: char, soft: bool) -> Option<char> {
 
 // Loanwords retaining a hard consonant before е. Keep this independent of
 // the stress dictionary so explicit stress marks retain the same consonants.
-fn hard_e_in_loanword(word: &str, consonant: char) -> bool {
-    let stem_consonants = [
-        ("синтез", "т"),
-        ("кафе", "ф"),
-        ("тест", "т"),
-        ("тембр", "т"),
-        ("теннис", "т"),
-        ("диспле", "л"),
-        ("интернет", "тн"),
-        ("интерфейс", "тф"),
-        ("менеджер", "мн"),
-        ("модел", "д"),
-        ("модем", "д"),
-    ];
-    stem_consonants
+fn hard_e_in_loanword(word: &str, consonant_index: usize) -> bool {
+    // Hardness belongs to a position in the stem. An inflection such as
+    // -те in синтезируйте must still palatalize its own consonant.
+    match consonant_index {
+        0 => {
+            ["тест", "тембр", "теннис", "менеджер"]
+                .iter()
+                .any(|stem| word.starts_with(stem))
+                || (word.starts_with("темп") && !word.starts_with("темпер"))
+                || (word.starts_with("термин") && !word.starts_with("терминал"))
+        }
+        2 => [
+            "кафе",
+            "интернет",
+            "интерфейс",
+            "менеджер",
+            "модел",
+            "модем",
+            "панел",
+        ]
         .iter()
-        .any(|(stem, consonants)| word.starts_with(stem) && consonants.contains(consonant))
-        || (consonant == 'т'
-            && ((word.starts_with("темп") && !word.starts_with("темпер"))
-                || (word.starts_with("термин") && !word.starts_with("терминал"))))
+        .any(|stem| word.starts_with(stem)),
+        3 => word.starts_with("синтез") || word.starts_with("синтет"),
+        4 => word.starts_with("диспле"),
+        5 => word.starts_with("интернет") || word.starts_with("интерфейс"),
+        _ => false,
+    }
 }
 
 fn raw_devoice(c: char) -> Option<char> {
@@ -2676,7 +2683,7 @@ fn word_to_phones_ctx(
             soft[i] = false;
             continue;
         }
-        let hard_e = chars.get(i + 1) == Some(&'е') && hard_e_in_loanword(&lw, c);
+        let hard_e = chars.get(i + 1) == Some(&'е') && hard_e_in_loanword(&lw, i);
         if i + 1 < n && is_palatalizing(chars[i + 1]) && !hard_e {
             soft[i] = true;
         }
@@ -2773,7 +2780,6 @@ fn word_to_phones_ctx(
                 'и' => 'I',
                 'э' if stressed => 'E',
                 'э' => 'I',
-                'е' if prev_char.is_some_and(|c| hard_e_in_loanword(&lw, c)) => 'E',
                 'е' if stressed => {
                     if after_soft {
                         'e'
