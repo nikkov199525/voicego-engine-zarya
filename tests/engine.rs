@@ -180,6 +180,28 @@ fn streaming_matches_vec_and_chunks() {
 }
 
 #[test]
+fn streaming_splits_are_independent_of_callback_size() {
+    let Some(eng) = engine() else { return };
+    let text = "Около моря медленно плыли облака и волны набегали на берег ".repeat(5);
+    for rate in [1.0, 1.48] {
+        let render = |chunk_samples| {
+            let params = SynthParams {
+                rate,
+                chunk_samples,
+                ..Default::default()
+            };
+            eng.synthesize_vec(&text, &params).unwrap()
+        };
+        let reference = render(65536);
+        for block in [64, 257, 1024] {
+            let chunks = render(block);
+            assert_eq!(chunks.len(), reference.len());
+            assert!(chunks == reference, "rate {rate} block {block}");
+        }
+    }
+}
+
+#[test]
 fn callback_and_concurrent_cancel() {
     let Some(eng) = engine() else {
         return;
