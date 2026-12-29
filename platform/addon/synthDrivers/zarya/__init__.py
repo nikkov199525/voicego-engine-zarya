@@ -29,7 +29,10 @@ def speech_parts(text, spelling):
     """Keep character navigation on the engine's isolated-symbol path."""
     text = normalize("NFC", text).replace("\ufe0e", "").replace("\ufe0f", "")
     if spelling:
-        yield from text
+        for i, char in enumerate(text):
+            if char == "\u0301" and i and text[i - 1].isalpha():
+                continue
+            yield char
     elif len(text) == 1:
         yield text
     elif text.strip():
@@ -118,7 +121,8 @@ class SynthDriver(Base):
                 for text in speech_parts(item, spelling):
                     if not text or (words and not spelling and text.isspace()):
                         continue
-                    isolated = spelling or len(text) == 1
+                    isolated = (spelling or len(text) == 1 or
+                                (len(text) == 2 and text[0].isalpha() and text[1] == "\u0301"))
                     if isolated:
                         flush()
                     words.append(text)

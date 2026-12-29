@@ -125,7 +125,10 @@ for file in (map(Path, sys.argv[1:]) if sys.argv[1:] else (ROOT / "dist").glob("
             assert render([title, "Б", role]) == render([title]) + render(["Б"]) + render([role])
             assert render([title, role]) == phrase
             print("NVDA phrase boundaries and pitch passed", flush=True)
-            for symbol in "БиЁйA?!.@9":
+            symbols = (''.join(map(chr, range(33, 127))) +
+                       ''.join(map(chr, range(ord("А"), ord("я") + 1))) +
+                       "Ёё₽€£№§…—±÷×√≤≥≠∞°©®™‰απ✓•❤🙂")
+            for symbol in symbols:
                 pcm = render([symbol])
                 assert any(pcm), symbol
                 assert render([" " + symbol + "  "]) == pcm, symbol
@@ -135,6 +138,11 @@ for file in (map(Path, sys.argv[1:]) if sys.argv[1:] else (ROOT / "dist").glob("
             assert render([" "]) == render([char_mode, " "])
             assert render(["  "]) == b""
             assert render([char_mode, "Е\u0308и\u0306❤\ufe0f"]) == render([char_mode, "Ёй❤"])
+            assert render([char_mode, "а\u0301?"]) == render([char_mode, "а?"])
+            assert render([title, "а\u0301", role]) == render([title, "а", role])
+            assert render(["Open 15 files"]) == render(["Open пятнадцать files"])
+            assert render(["Save 15% today"]) == render(["Save пятнадцать процентов today"])
+            assert render(["5 + 2 = 7"]) == render(["пять плюс два равно́ семь"])
             symbols = "Б? A@"
             expected = b"".join(render([symbol]) for symbol in symbols)
             assert render([char_mode, symbols, normal_mode, "слово"]) == expected + render(["слово"])

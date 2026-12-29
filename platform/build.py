@@ -39,6 +39,9 @@ def main():
                 addon.write(path, path.relative_to(PLATFORM / "addon").as_posix())
         for name in PACK_FILES:
             addon.write(pack / name, "voices/sonya/" + name, compress_type=zipfile.ZIP_STORED)
+        stress = pack / "extra_stress.tsv"
+        if stress.is_file():
+            addon.write(stress, "voices/sonya/" + stress.name)
         addon.write(ROOT / "LICENSE-MIT", "LICENSE-MIT.txt")
         for arch, target in WINDOWS.items():
             addon.write(target_dir / target / "release/zarya_bridge.dll",
