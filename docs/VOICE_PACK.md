@@ -114,10 +114,16 @@ For connected speech with an extended index the engine scores both halves
 of each phone in a bounded search across a phrase. It uses duration, pitch,
 stress and neighbour features from `rec10` along with the spectral costs.
 Adjacent units from one uninterrupted recording are concatenated directly.
-Other joins use phase alignment and a raised-cosine crossfade. At neutral
-pitch the original pitch movement is retained. The isolated-character
-renderer and packs without valid join tables keep local selection and
-explicit pitch contours.
+At other joins the renderer estimates the period on both sides. For voiced
+audio it extends each edge by less than one cycle from the samples already
+read. It searches for matching phases, blends the two cycles with a
+raised-cosine window and gradually releases the level correction. Noise and
+stop releases use a short crossfade without repeating samples. A streaming
+callback receives only samples outside the part still needed for a join.
+
+At neutral pitch the original pitch movement is retained. The isolated
+character renderer and packs without valid join tables keep local selection
+and explicit pitch contours.
 
 ## Optional personas (`presets.toml`)
 

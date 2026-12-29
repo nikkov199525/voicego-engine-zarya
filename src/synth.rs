@@ -17,7 +17,6 @@ use crate::style::{self, PresetTable, StyleConfig};
 use crate::unitdb::UnitDb;
 
 pub const SAMPLE_RATE: u32 = 22050;
-const JOIN_TAIL_KEEP: usize = 640;
 const MAX_PHRASE_PHONES: usize = 96;
 
 #[derive(Clone, Debug)]
@@ -549,7 +548,7 @@ impl SynthEngine {
             return Ok(());
         }
         let mut sc = Scratch::default();
-        let mut sink = Sink::new(params.chunk_samples, cancel, &mut cb);
+        let mut sink = Sink::new(params.chunk_samples, self.pack.sample_rate, cancel, &mut cb);
         self.run_phrases(&phrases, &params, &style, &mut sc, &mut sink)?;
         sink.finish()
     }
@@ -614,8 +613,12 @@ impl SynthEngine {
                             seg_out.extend_from_slice(c);
                             true
                         };
-                        let mut sink =
-                            Sink::new(params.chunk_samples.max(4096), None, &mut collect);
+                        let mut sink = Sink::new(
+                            params.chunk_samples.max(4096),
+                            self.pack.sample_rate,
+                            None,
+                            &mut collect,
+                        );
                         match self.run_phrases(&sub, &params, &style, &mut sc, &mut sink) {
                             Ok(trail_len) => sink.finish().map(|_| (seg_out, trail_len, lead_len)),
                             Err(e) => Err(e),
@@ -1080,7 +1083,7 @@ impl SynthEngine {
                 return Err(SynthError::Cancelled);
             }
         }
-        sink.push_audio(&sc.group_shape, sr, join_previous, &mut sc.join)?;
+        sink.push_audio(&sc.group_shape, join_previous, &mut sc.join)?;
         Ok(scale_samples(trail_len, ph.boundary_rate(params.rate)))
     }
 
@@ -1429,6 +1432,7 @@ struct Scratch {
 
 struct Sink<'a, F: FnMut(&[i16]) -> bool> {
     buf: Vec<i16>,
+    sr: u32,
     emit_pos: usize,
     chunk: usize,
     cancel: Option<&'a AtomicBool>,
@@ -1437,9 +1441,10 @@ struct Sink<'a, F: FnMut(&[i16]) -> bool> {
 }
 
 impl<'a, F: FnMut(&[i16]) -> bool> Sink<'a, F> {
-    fn new(chunk: usize, cancel: Option<&'a AtomicBool>, cb: &'a mut F) -> Self {
+    fn new(chunk: usize, sr: u32, cancel: Option<&'a AtomicBool>, cb: &'a mut F) -> Self {
         Self {
             buf: Vec::new(),
+            sr,
             emit_pos: 0,
             chunk: chunk.max(64),
             cancel,
@@ -1459,7 +1464,7 @@ impl<'a, F: FnMut(&[i16]) -> bool> Sink<'a, F> {
     fn flush_ready(&mut self) -> Result<(), SynthError> {
         loop {
             self.check_cancel()?;
-            let limit = self.buf.len().saturating_sub(JOIN_TAIL_KEEP);
+            let limit = self.buf.len().saturating_sub(psola::join_history(self.sr));
             if limit < self.emit_pos + self.chunk {
                 break;
             }
@@ -1479,11 +1484,11 @@ impl<'a, F: FnMut(&[i16]) -> bool> Sink<'a, F> {
     fn push_audio(
         &mut self,
         audio: &[i16],
-        sr: u32,
         join_previous: bool,
         sc: &mut JoinScratch,
     ) -> Result<(), SynthError> {
         self.check_cancel()?;
+        let sr = self.sr;
         if join_previous
             && self.buf.len().saturating_sub(self.emit_pos) >= (sr as usize / 500).max(8)
         {
