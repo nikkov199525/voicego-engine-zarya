@@ -38,14 +38,14 @@ class Base:
         return getattr(self, "_get_" + name)()
 
     def __setattr__(self, name, value):
-        if name in ("rate", "pitch", "volume", "variant", "voice"):
+        if name in ("rate", "pitch", "volume", "voice"):
             getattr(self, "_set_" + name)(value)
         else:
             super().__setattr__(name, value)
 
 
-for key in ("Voice", "Variant", "Rate", "Pitch", "Volume"):
-    setattr(Base, key + "Setting", str)
+for key in ("Voice", "Rate", "Pitch", "Volume"):
+    setattr(Base, key + "Setting", lambda key=key: key)
 commands = {key + "Command": type(key + "Command", (), {}) for key in
             ("Break", "CharacterMode", "Index", "Pitch", "Rate", "Volume")}
 sys.modules["speech.commands"] = SimpleNamespace(**commands)
@@ -75,10 +75,9 @@ for file in (map(Path, sys.argv[1:]) if sys.argv[1:] else (ROOT / "dist").glob("
         try:
             assert set(synth.availableVoices) == {path.name for path in driver.voices_dir().iterdir()}
             assert list(synth.availableVoices) == ["sonya"]
-            assert len(synth.availableVariants) == 12
+            assert synth.supportedSettings == ("Voice", "Rate", "Pitch", "Volume")
             for voice in synth.availableVoices:
                 synth.voice = voice
-                synth.variant = "warm"
                 mark = commands["IndexCommand"]()
                 mark.index = 3
                 pause = commands["BreakCommand"]()
@@ -103,7 +102,29 @@ for file in (map(Path, sys.argv[1:]) if sys.argv[1:] else (ROOT / "dist").glob("
                 assert done.wait(10)
                 return bytes(synth._player.data)
 
-            synth.variant = "neutral"
+            title = "Выбор синтезатора"
+            role = "диалог"
+            phrase = render([title + " " + role])
+            assert phrase and render([title + "  ", "  ", role]) == phrase
+            assert render([title, " ", role]) == phrase
+            assert render([title + "\x01" + role]) == phrase
+            assert render(["Выбор", "синтезатора", role]) == phrase
+            split = render([title]) + render([role])
+            assert split != phrase
+            indexes.clear()
+            assert render([title, mark, role]) == split and indexes == [3]
+            assert render([title, pause, role]) == render([title]) + bytes(4410) + render([role])
+            pitch = commands["PitchCommand"]()
+            pitch.settingName = "pitch"
+            pitch.newValue = 50
+            assert render([title, pitch, role]) == phrase
+            pitch.newValue = 0
+            low = render([pitch, role])
+            assert any(low) and low != render([role])
+            assert render([title, pitch, role]) == render([title]) + low
+            assert render([title, "Б", role]) == render([title]) + render(["Б"]) + render([role])
+            assert render([title, role]) == phrase
+            print("NVDA phrase boundaries and pitch passed", flush=True)
             for symbol in "БиЁйA?!.@9":
                 pcm = render([symbol])
                 assert any(pcm), symbol
@@ -111,6 +132,7 @@ for file in (map(Path, sys.argv[1:]) if sys.argv[1:] else (ROOT / "dist").glob("
                 assert render([char_mode, symbol]) == pcm, symbol
             for symbol in (" ", "\t", "\n", "\0"):
                 assert any(render([char_mode, symbol])), repr(symbol)
+            assert render([" "]) == render([char_mode, " "])
             assert render(["  "]) == b""
             assert render([char_mode, "Е\u0308и\u0306❤\ufe0f"]) == render([char_mode, "Ёй❤"])
             symbols = "Б? A@"

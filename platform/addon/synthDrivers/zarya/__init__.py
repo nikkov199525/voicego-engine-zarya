@@ -14,16 +14,10 @@ from synthDriverHandler import (SynthDriver as Base, VoiceInfo, synthDoneSpeakin
 
 from . import native, packs
 
-PRESETS = {
-    "neutral": "Нейтральный", "warm": "Тёплый", "bright": "Яркий",
-    "soft": "Мягкий", "young": "Молодой", "deep": "Глубокий", "radio": "Радио",
-    "resonant": "Резонансный", "whisper": "Шёпот", "velvet": "Бархатный",
-    "warmbreath": "Тёплый с придыханием", "softlow": "Мягкий низкий",
-}
-
 
 def voices_dir():
     return Path(__file__).resolve().parents[2] / "voices"
+
 
 def speech_rate(percent):
     """Map the NVDA percentage to the calibrated voice rate multiplier."""
@@ -40,13 +34,13 @@ def speech_parts(text, spelling):
         yield text
     elif text.strip():
         # NVDA can surround a single item with whitespace in ordinary speech.
-        yield text.strip()
+        yield text.replace("\x01", " ").strip()
 
 
 class SynthDriver(Base):
     name = "zarya"
     description = "Zarya"
-    supportedSettings = (Base.VoiceSetting(), Base.VariantSetting(), Base.RateSetting(),
+    supportedSettings = (Base.VoiceSetting(), Base.RateSetting(),
                          Base.PitchSetting(), Base.VolumeSetting())
     supportedCommands = {IndexCommand, BreakCommand, CharacterModeCommand,
                          RateCommand, PitchCommand, VolumeCommand}
@@ -61,7 +55,6 @@ class SynthDriver(Base):
         self.rate = 40
         self.pitch = 50
         self.volume = 100
-        self.variant = "neutral"
         self._voice = next(iter(self.availableVoices))
         self._dll = native.load(native.library_path())
         self._player = nvwave.WavePlayer(1, 22050, 16, outputDevice=config.conf["audio"]["outputDevice"])
@@ -78,9 +71,6 @@ class SynthDriver(Base):
                            for key, info in packs.CATALOG.items()
                            if packs.installed(voices_dir(), key))
 
-    def _getAvailableVariants(self):
-        return OrderedDict((key, VoiceInfo(key, name)) for key, name in PRESETS.items())
-
     def _get_voice(self):
         return self._voice
 
@@ -88,12 +78,6 @@ class SynthDriver(Base):
         if value in self.availableVoices and value != self._voice:
             self.cancel()
             self._voice = value
-
-    def _get_variant(self):
-        return self._preset
-
-    def _set_variant(self, value):
-        self._preset = value if value in PRESETS else "neutral"
 
     def _get_rate(self):
         return self._rate
@@ -117,18 +101,39 @@ class SynthDriver(Base):
         settings = {"rate": self.rate, "pitch": self.pitch, "volume": self.volume}
         parts = []
         spelling = False
+        words = []
+
+        def flush():
+            if words:
+                parts.append((" ".join(words), speech_rate(settings["rate"]),
+                              2 ** ((settings["pitch"] - 50) / 50),
+                              settings["volume"] / 100))
+                words.clear()
+
         for item in speechSequence:
             if isinstance(item, str):
+                # NVDA can send a label and its role as adjacent strings.
+                # Preserve one contour across these, but keep isolated keys
+                # on the character path, including whitespace in spelling.
                 for text in speech_parts(item, spelling):
-                    parts.append((text, speech_rate(settings["rate"]),
-                                  2 ** ((settings["pitch"] - 50) / 50),
-                                  settings["volume"] / 100, self.variant))
+                    if not text or (words and not spelling and text.isspace()):
+                        continue
+                    isolated = spelling or len(text) == 1
+                    if isolated:
+                        flush()
+                    words.append(text)
+                    if isolated:
+                        flush()
             elif isinstance(item, CharacterModeCommand):
                 spelling = item.state
             elif isinstance(item, (RateCommand, PitchCommand, VolumeCommand)):
-                settings[item.settingName] = item.newValue
+                if settings[item.settingName] != item.newValue:
+                    flush()
+                    settings[item.settingName] = item.newValue
             elif isinstance(item, (IndexCommand, BreakCommand)):
+                flush()
                 parts.append(item)
+        flush()
         with self._lock:
             if not self._terminated:
                 self._queue.put((self._generation, self._voice, parts))

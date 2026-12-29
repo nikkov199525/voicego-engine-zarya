@@ -37,10 +37,8 @@ def main():
         for path in sorted((PLATFORM / "addon").rglob("*")):
             if path.is_file() and path.suffix in (".ini", ".py", ".json", ".html"):
                 addon.write(path, path.relative_to(PLATFORM / "addon").as_posix())
-        for name in (*PACK_FILES, "presets.toml"):
-            path = pack / name
-            if path.is_file():
-                addon.write(path, "voices/sonya/" + name, compress_type=zipfile.ZIP_STORED)
+        for name in PACK_FILES:
+            addon.write(pack / name, "voices/sonya/" + name, compress_type=zipfile.ZIP_STORED)
         addon.write(ROOT / "LICENSE-MIT", "LICENSE-MIT.txt")
         for arch, target in WINDOWS.items():
             addon.write(target_dir / target / "release/zarya_bridge.dll",

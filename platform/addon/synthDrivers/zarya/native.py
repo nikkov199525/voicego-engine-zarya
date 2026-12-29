@@ -35,7 +35,7 @@ class Voice:
         self.dll.tts_close(self.handle)
         self.handle = None
 
-    def speak(self, text, rate, pitch, volume, preset, feed):
+    def speak(self, text, rate, pitch, volume, feed):
         errors = []
         if text == "\0":
             text = "нулевой символ"
@@ -49,7 +49,7 @@ class Voice:
                 return 1
 
         status = self.dll.tts_speak(self.handle, text.replace("\0", " ").encode(
-            errors="replace"), rate, pitch, volume, preset.encode(), callback, None)
+            errors="replace"), rate, pitch, volume, b"", callback, None)
         if errors:
             raise errors[0]
         if status < 0:
