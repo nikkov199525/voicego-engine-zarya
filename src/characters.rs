@@ -114,12 +114,12 @@ pub fn character_name(c: char) -> String {
         '^' => "циркумфле́кс",
         '~' => "ти́льда",
         '`' => "тупо́е ударе́ние",
-        '\'' => "апо́строф",
-        '"' => "кавы́чки",
+        '\'' => "апостро́ф",
+        '"' => "кавы́чка",
         '«' => "открыва́ющая кавы́чка",
         '»' => "закрыва́ющая кавы́чка",
-        '‘' => "открыва́ющий апо́строф",
-        '’' => "закрыва́ющий апо́строф",
+        '‘' => "открыва́ющий апостро́ф",
+        '’' => "закрыва́ющий апостро́ф",
         '“' => "открыва́ющая кавы́чка",
         '”' => "закрыва́ющая кавы́чка",
         '(' => "ле́вая кру́глая ско́бка",
@@ -133,7 +133,7 @@ pub fn character_name(c: char) -> String {
         '≤' => "ме́ньше и́ли равно́",
         '≥' => "бо́льше и́ли равно́",
         '≠' => "не равно́",
-        '×' => "умножи́ть",
+        '×' => "умно́жить",
         '÷' => "раздели́ть",
         '±' => "плюс ми́нус",
         '√' => "ко́рень",
@@ -258,6 +258,10 @@ pub(crate) fn letter_phones(c: char) -> Option<&'static str> {
 }
 
 pub(crate) fn isolated_symbol(text: &str) -> Option<char> {
+    // Some clients pad a navigation item with whitespace. Keep an actual
+    // space or line break when that is the whole item.
+    let trimmed = text.trim();
+    let text = if trimmed.is_empty() { text } else { trimmed };
     let mut chars = text
         .chars()
         .filter(|&c| !matches!(c, '\u{fe0e}' | '\u{fe0f}'));
@@ -266,22 +270,37 @@ pub(crate) fn isolated_symbol(text: &str) -> Option<char> {
     if chars.next().is_some() {
         return None;
     }
-    match (first, second) {
-        (c, None) => Some(c),
-        (c, Some('\u{301}')) if c.is_alphabetic() => Some(c),
-        ('е', Some('\u{308}')) => Some('ё'),
-        ('Е', Some('\u{308}')) => Some('Ё'),
-        ('и', Some('\u{306}')) => Some('й'),
-        ('И', Some('\u{306}')) => Some('Й'),
+    match second {
+        None => Some(first),
+        Some(mark) => combine(first, mark),
+    }
+}
+
+fn combine(first: char, mark: char) -> Option<char> {
+    match (first, mark) {
+        (c, '\u{301}') if c.is_alphabetic() => Some(c),
+        ('е', '\u{308}') => Some('ё'),
+        ('Е', '\u{308}') => Some('Ё'),
+        ('и', '\u{306}') => Some('й'),
+        ('И', '\u{306}') => Some('Й'),
         _ => None,
     }
 }
 
-/// Expand every scalar to its spoken name for explicit character mode.
+/// Spell the same character names used for isolated navigation, keeping
+/// decomposed Russian letters together and ignoring presentation selectors.
 pub fn spell_text(text: &str) -> String {
-    text.chars()
+    let mut names = Vec::new();
+    let mut chars = text
+        .chars()
         .filter(|&c| !matches!(c, '\u{fe0e}' | '\u{fe0f}'))
-        .map(character_name)
-        .collect::<Vec<_>>()
-        .join(", ")
+        .peekable();
+    while let Some(mut c) = chars.next() {
+        if let Some(combined) = chars.peek().and_then(|&next| combine(c, next)) {
+            c = combined;
+            chars.next();
+        }
+        names.push(character_name(c));
+    }
+    names.join(", ")
 }

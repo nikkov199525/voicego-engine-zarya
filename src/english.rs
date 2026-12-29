@@ -37,69 +37,6 @@ fn is_vowel(c: u8) -> bool {
     matches!(c, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
 }
 
-pub fn number_words(n: u64) -> Vec<String> {
-    const UNITS: [&str; 20] = [
-        "zero",
-        "one",
-        "two",
-        "three",
-        "four",
-        "five",
-        "six",
-        "seven",
-        "eight",
-        "nine",
-        "ten",
-        "eleven",
-        "twelve",
-        "thirteen",
-        "fourteen",
-        "fifteen",
-        "sixteen",
-        "seventeen",
-        "eighteen",
-        "nineteen",
-    ];
-    const TENS: [&str; 10] = [
-        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
-    ];
-    fn triplet(n: u64, out: &mut Vec<String>) {
-        if n >= 100 {
-            out.push(UNITS[(n / 100) as usize].into());
-            out.push("hundred".into());
-        }
-        let rest = n % 100;
-        if rest >= 20 {
-            out.push(TENS[(rest / 10) as usize].into());
-            if rest % 10 != 0 {
-                out.push(UNITS[(rest % 10) as usize].into());
-            }
-        } else if rest != 0 {
-            out.push(UNITS[rest as usize].into());
-        }
-    }
-    if n == 0 {
-        return vec!["zero".into()];
-    }
-    let mut out = Vec::new();
-    for (scale, word) in [
-        (1_000_000_000_000_000_000, "quintillion"),
-        (1_000_000_000_000_000, "quadrillion"),
-        (1_000_000_000_000, "trillion"),
-        (1_000_000_000, "billion"),
-        (1_000_000, "million"),
-        (1_000, "thousand"),
-    ] {
-        let group = (n / scale) % 1000;
-        if group != 0 {
-            triplet(group, &mut out);
-            out.push(word.into());
-        }
-    }
-    triplet(n % 1000, &mut out);
-    out
-}
-
 /// Use the pronunciation of a known stem before trying spelling rules.
 /// The suffix is selected from the last sound, not the last written letter.
 pub(crate) fn inflected<F>(word: &str, mut lookup: F) -> Option<Vec<(String, bool)>>
