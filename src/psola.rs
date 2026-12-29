@@ -21,6 +21,7 @@ pub struct JoinScratch {
 #[derive(Default)]
 pub struct PsolaScratch {
     lp: Vec<f32>,
+    bass: Vec<f32>,
     acc: Vec<f32>,
     wsum: Vec<f32>,
     hann: Vec<f32>,
@@ -728,13 +729,11 @@ fn scale_timeline(
     let last_source = x.len() - window;
     let last_target = target - window;
     let short = character.is_some();
-    let speech_timing = character
-        .filter(|(_, user_rate)| (rate - user_rate).abs() > 0.001)
-        .and_then(|(speech, user_rate)| {
-            let start = speech.start as f64 / user_rate as f64;
-            let end = target as f64 - (x.len() - speech.end) as f64 / user_rate as f64;
-            (end - start > window as f64).then_some((speech, start, end, user_rate as f64))
-        });
+    let speech_timing = character.and_then(|(speech, user_rate)| {
+        let start = speech.start as f64 / user_rate as f64;
+        let end = target as f64 - (x.len() - speech.end) as f64 / user_rate as f64;
+        (end - start > window as f64).then_some((speech, start, end, user_rate as f64))
+    });
     out.reserve(target);
     out.extend_from_slice(&x[..window]);
     let mut pos = 0;
@@ -919,6 +918,46 @@ pub fn apply_pitch_contour_abs_into<F: Fn(f64, f32) -> f32>(
     );
 }
 
+// Extract the low harmonics over a fraction of the local cycle. Two
+// symmetric passes leave the pulse positions unchanged.
+fn bass_track(x: &[i16], track: &Track, filtered: &mut Vec<f32>) {
+    let n = x.len();
+    let mut prefix = vec![0.0f64; n + 1];
+    filtered.resize(n, 0.0);
+    for pass in 0..2 {
+        for i in 0..n {
+            prefix[i + 1] = prefix[i]
+                + if pass == 0 {
+                    x[i] as f64
+                } else {
+                    filtered[i] as f64
+                };
+        }
+        for i in 0..n {
+            let radius = track.at(i as f32).0 * 0.17;
+            let rad = radius as usize;
+            let lo = i.saturating_sub(rad);
+            let hi = (i + rad + 1).min(n);
+            // Interpolate widths to avoid a step when the tracked period
+            // crosses an integer number of samples.
+            let mean = |a: usize, b: usize| ((prefix[b] - prefix[a]) / (b - a) as f64) as f32;
+            let a = mean(lo, hi);
+            let b = mean(lo.saturating_sub(1), (hi + 1).min(n));
+            filtered[i] = a + radius.fract() * (b - a);
+        }
+    }
+}
+
+fn interpolate<T: Copy + Into<f32>>(x: &[T], pos: f32) -> f32 {
+    let i = pos as usize;
+    if pos < 0.0 || i >= x.len() {
+        return 0.0;
+    }
+    let a = x[i].into();
+    let b = x[(i + 1).min(x.len() - 1)].into();
+    a + (pos - i as f32) * (b - a)
+}
+
 fn contour_core<F: Fn(f64, f32, f32) -> f32>(
     x: &[i16],
     sr: u32,
@@ -988,6 +1027,7 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
         smooth += decay * (*confidence - smooth);
         *confidence = smooth;
     }
+    sc.bass.clear();
     sc.acc.clear();
     sc.acc.resize(n, 0.0);
     sc.wsum.clear();
@@ -1056,40 +1096,52 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
                 mark_index += 1;
             }
             let epoch = sc.marks[mark_index];
-            // On a deep downward shift a two-period grain no longer
-            // overlaps its neighbours. Widen it gradually, keeping both
-            // adjacent source pulses outside the window. Moderate changes
-            // use the recorded samples directly.
-            let widen = ((0.75 - fac) * 4.0).clamp(0.0, 1.0);
-            let step = 1.0 - 0.18 * widen;
-            let wlen = ((2.0 * per / step).round() as usize).clamp(16, sr as usize / 25);
-            let half = wlen / 2;
-            hann_weights(wlen, &mut sc.hann);
+            let mix = ((0.75 - fac) * 4.0).clamp(0.0, 1.0);
+            let widen = mix * mix * (3.0 - 2.0 * mix);
             let center = t.floor() as usize;
             last = center;
+            if widen > 0.0 {
+                if sc.bass.is_empty() {
+                    bass_track(x, &track, &mut sc.bass);
+                }
+                // Follow the longer output cycle in the low band. Stretching
+                // the entire waveform by this amount also shifts the formants.
+                // Keep the upper band close to its native sampling interval
+                // and taper it before the adjacent source pulse enters.
+                let half = (per * (1.0 + widen * (1.0 / fac - 1.0))).round() as usize;
+                let dst = center.saturating_sub(half);
+                let limit = (center + half + 1).min(n);
+                hann_weights(half * 2 + 1, &mut sc.hann);
+                for i in dst..limit {
+                    let rel = i as f32 - center as f32 - t.fract() * widen;
+                    let w = sc.hann[i + half - center];
+                    let delta = rel * (1.0 - 0.045 * widen);
+                    let pos = epoch as f32 + delta;
+                    let s = interpolate(x, pos);
+                    let bass = interpolate(&sc.bass, pos);
+                    let shifted = interpolate(&sc.bass, epoch as f32 + rel * fac);
+                    let edge = ((1.0 - delta.abs() / per) * 2.0).clamp(0.0, 1.0);
+                    let taper = edge * edge * (3.0 - 2.0 * edge);
+                    sc.acc[i] +=
+                        w * (widen * shifted + (s - widen * bass) * (1.0 - widen * (1.0 - taper)));
+                    sc.wsum[i] += w;
+                }
+                t += hop;
+                continue;
+            }
+            let wlen = ((2.0 * per).round() as usize).clamp(16, sr as usize / 25);
+            let half = wlen / 2;
+            hann_weights(wlen, &mut sc.hann);
             let dst = center.saturating_sub(half);
             let skip = half.saturating_sub(center);
             let len = (wlen - skip).min(n - dst);
             sc.src_win.clear();
             sc.src_win.resize(len, 0);
-            if widen == 0.0 {
-                let offset = half - skip;
-                let pad = offset.saturating_sub(epoch).min(len);
-                let from = epoch.saturating_sub(offset);
-                let count = (len - pad).min(n - from);
-                sc.src_win[pad..pad + count].copy_from_slice(&x[from..from + count]);
-            } else {
-                for (i, sample) in sc.src_win.iter_mut().enumerate() {
-                    let delta = (i + skip) as isize - half as isize;
-                    let pos = epoch as f32 + (delta as f32 - t.fract() * widen) * step;
-                    let lo = pos as usize;
-                    if pos >= 0.0 && lo < n {
-                        let a = x[lo] as f32;
-                        let b = x[(lo + 1).min(n - 1)] as f32;
-                        *sample = (a + (pos - lo as f32) * (b - a)).round() as i16;
-                    }
-                }
-            }
+            let offset = half - skip;
+            let pad = offset.saturating_sub(epoch).min(len);
+            let from = epoch.saturating_sub(offset);
+            let count = (len - pad).min(n - from);
+            sc.src_win[pad..pad + count].copy_from_slice(&x[from..from + count]);
             simd::mix_add_f32_and_wsum(
                 &mut sc.acc[dst..dst + len],
                 &mut sc.wsum[dst..dst + len],
@@ -1344,6 +1396,48 @@ mod tests {
                     "{sr} Hz at {ratio}: target {target}, input {original}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn lowering_an_octave_keeps_the_high_resonance_near_its_source_band() {
+        for sr in [16000, 22050] {
+            let period = sr as usize / 210;
+            let phase = std::f64::consts::TAU / period as f64;
+            let x: Vec<_> = (0..period * 80)
+                .map(|i| {
+                    let t = i as f64 * phase;
+                    (7000.0 * t.sin() + 2500.0 * (10.0 * t).sin()) as i16
+                })
+                .collect();
+            let mut out = Vec::new();
+            shift_pitch_into(&x, sr, 0.5, &mut PsolaScratch::default(), &mut out);
+            let core = &out[period * 10..period * 70];
+            let magnitude = |harmonic: f64| {
+                let mut re = 0.0;
+                let mut im = 0.0;
+                for (i, &v) in core.iter().enumerate() {
+                    let t = i as f64 * phase * harmonic;
+                    re += t.cos() * f64::from(v);
+                    im += t.sin() * f64::from(v);
+                }
+                2.0 * re.hypot(im) / core.len() as f64
+            };
+            assert!(magnitude(0.5) > 3000.0);
+            // The nearest output harmonics bracket the resonance. Measure
+            // the band, allowing for the new harmonic spacing.
+            let band = |center: f64| {
+                (-60..=60)
+                    .map(|i| magnitude(center + i as f64 / 60.0).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+            };
+            assert!(
+                band(10.0) > 700.0 && band(10.0) > 2.0 * band(5.0),
+                "{sr} Hz: original band {}, shifted band {}",
+                band(10.0),
+                band(5.0)
+            );
         }
     }
 

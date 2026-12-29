@@ -228,8 +228,8 @@ impl VoicePack {
             )));
         }
         let presets = PresetTable::load_pack(dir).map_err(SynthError::Synth)?;
-        let output_gain = output_gain.unwrap_or(if name == "sonya" { 1.65 } else { 1.0 });
-        let character_gain = character_gain.unwrap_or(if name == "sonya" { 1.16 } else { 1.0 });
+        let output_gain = output_gain.unwrap_or(1.0);
+        let character_gain = character_gain.unwrap_or(1.0);
         Ok(Self {
             dir: dir.to_path_buf(),
             name,
@@ -754,6 +754,7 @@ impl SynthEngine {
             let rec = u.rec(id);
             (rec.flag == 0).then_some(rec.start + rec.dur)
         };
+        let guard = boundary_guard(sr);
         let mut previous_end = None;
         if emit_lead {
             if let Some(c) = cancel {
@@ -763,6 +764,10 @@ impl SynthEngine {
                 }
             }
             self.append_boundary(&raw, true, &mut phrase, sc)?;
+            if ph.character_contour.is_none() {
+                let trim = phrase.len().saturating_sub(guard);
+                phrase.drain(..trim);
+            }
             previous_end = self.boundary_cid(&raw, true).and_then(unbroken_end);
         }
         let mut trimmed_closure = 0;
@@ -788,7 +793,7 @@ impl SynthEngine {
         // A whole name already contains the onset and release. Keep a
         // short guard either side and taper the actual voice, not only
         // the outermost samples of the surrounding pause.
-        let guard = sr as usize * 132 / 1000;
+        let fast_lead = (sr as f32 * 0.007 * (params.rate - 1.0).clamp(0.0, 0.5)) as usize;
         // Initial affricates and stops before a glide may only have a
         // usable release. A borrowed closure can bring in a previous vowel.
         let release = if recording.is_none()
@@ -807,8 +812,10 @@ impl SynthEngine {
             None
         };
         let natural = recording.is_some() || release.is_some();
+        if natural {
+            phrase.truncate(guard + fast_lead);
+        }
         if let Some(cid) = release {
-            phrase.truncate(guard);
             self.pack
                 .fill_unit(cid, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
             let start = phrase.len();
@@ -821,7 +828,6 @@ impl SynthEngine {
                 stressed: false,
             });
         } else if let Some(record) = &recording {
-            phrase.truncate(guard);
             let origin = self.pack.sample_at(record.start);
             let end = record.ends[n - 1];
             self.pack
@@ -867,7 +873,24 @@ impl SynthEngine {
                 u.lookup_into(cur, left, right, false, &mut sc.right_ids);
             }
             let start = phrase.len();
-            if sequence.is_none() && (sc.left_ids.is_empty() || sc.right_ids.is_empty()) {
+            let cluster_release =
+                if pi == 0 && left == b'#' && cur == b'k' && right == b'n' && sequence.is_some() {
+                    crate::path_selection::initial_release(
+                        u,
+                        cur,
+                        right,
+                        durations[pi] as u32,
+                        &mut sc.right_ids,
+                    )
+                } else {
+                    None
+                };
+            if let Some(cid) = cluster_release {
+                self.pack
+                    .fill_unit(cid, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
+                psola::join_segment(&mut phrase, &sc.unit_pcm, sr, false, &mut sc.join);
+                previous_end = unbroken_end(cid);
+            } else if sequence.is_none() && (sc.left_ids.is_empty() || sc.right_ids.is_empty()) {
                 let cands = if !sc.left_ids.is_empty() {
                     &sc.left_ids
                 } else {
@@ -1029,7 +1052,7 @@ impl SynthEngine {
         let trail_start = phrase.len();
         if ph.is_seg_end || ph.pause_ms.is_some() {
             self.append_boundary(&raw, false, &mut phrase, sc)?;
-            if natural {
+            if natural || ph.character_contour.is_none() {
                 phrase.truncate(trail_start + guard);
             }
         }
@@ -1117,9 +1140,7 @@ impl SynthEngine {
             }
         }
         let mut rate = if natural {
-            // Compensate for the short attack lost when speeding up a
-            // single syllable, without lengthening the boundary guards.
-            params.rate - 0.032 * ((params.rate - 1.0) / 0.48).clamp(0.0, 1.0)
+            params.rate
         } else {
             ph.rate(params.rate)
         };
@@ -1162,39 +1183,39 @@ impl SynthEngine {
                 .sum::<f64>();
             (energy / sc.group_shape.len().max(1) as f64).sqrt() as f32
         };
-        let level_adjustment = if natural && ph.character_contour.is_some() {
+        let level_adjustment = if self.pack.name == "sonya" {
+            // Calibrate against active speech, independently of padding,
+            // user volume and any explicit output gain from the pack.
+            let level = style::active_level(&sc.group_shape, sr).max(1.0);
+            let trim = if ph.keep_padding() {
+                (4400.0 / level).powf(0.57).clamp(0.56, 1.35)
+            } else {
+                (4900.0 / level).powf(0.4).clamp(0.70, 1.1)
+            };
+            if ph.character_contour.is_some() {
+                trim * self.pack.character_gain
+            } else {
+                trim
+            }
+        } else if natural && ph.character_contour.is_some() {
             self.pack.character_gain
         } else if let Some(kind) = ph.character_contour {
-            // Compensate for recording-level differences before user volume.
             let target = match kind {
                 CharacterContour::OpenLetter | CharacterContour::HighLetter => 10500.0,
-                // An unstressed liquid tail spreads the energy across both phones.
-                CharacterContour::LowLetter if ph.chars.last() == Some(&'L') => 8350.0,
                 CharacterContour::LowLetter => 7000.0,
                 CharacterContour::Digit | CharacterContour::RisingDigit => 8500.0,
                 CharacterContour::Other => 7000.0,
             };
             let nominal = self.pack.output_gain * self.pack.character_gain;
-            let correction = (target / (rms() * nominal).max(1.0))
-                .powf(0.90)
-                .clamp(0.65, 3.5);
-            self.pack.character_gain * correction
-        } else if (sequence.is_some() || natural) && self.pack.name == "sonya" {
-            if ph.short_word.is_some() && !natural {
-                // A single short word can draw all its voiced energy from
-                // one unusually quiet recording. Use one gain for the word.
-                1.18 * (3100.0 / rms().max(1.0)).powf(0.28).clamp(0.85, 1.45)
-            } else {
-                1.18
-            }
+            self.pack.character_gain
+                * (target / (rms() * nominal).max(1.0))
+                    .powf(0.90)
+                    .clamp(0.65, 3.5)
         } else {
             1.0
         };
         let gain = params.volume.max(1.0) * self.pack.output_gain * level_adjustment;
-        if self.pack.name == "sonya"
-            && params.tone == 0.0
-            && (sequence.is_some() || natural || letter)
-        {
+        if self.pack.name == "sonya" && params.tone == 0.0 {
             style::speech_output(&mut sc.group_shape, gain, sr);
         } else {
             style::apply_output_at_rate(&mut sc.group_shape, gain, params.tone, sr);
@@ -1253,7 +1274,12 @@ impl SynthEngine {
         let sr = self.pack.sample_rate as u64;
         let s0 = (rec.start as u64 * sr + 5000) / 10000;
         let s1 = ((rec.start as u64 + rec.dur as u64) * sr + 5000) / 10000;
-        s1.saturating_sub(s0) as usize
+        let n = s1.saturating_sub(s0) as usize;
+        if ph.character_contour.is_none() {
+            n.min(boundary_guard(self.pack.sample_rate))
+        } else {
+            n
+        }
     }
 
     fn append_boundary(
@@ -1276,6 +1302,10 @@ impl SynthEngine {
         }
         Ok(())
     }
+}
+
+fn boundary_guard(sr: u32) -> usize {
+    sr as usize * 134 / 1000
 }
 
 fn shape_letter(pcm: &mut [i16], start: usize, nucleus: usize, end: usize, sr: u32) {
@@ -1340,6 +1370,7 @@ struct Phrase {
     left_context: char,
     right_context: char,
     starts_word: bool,
+    english: Vec<bool>,
     english_count: usize,
     character_contour: Option<CharacterContour>,
     short_word: Option<WordContour>,
@@ -1385,8 +1416,10 @@ fn short_word_extension(phones: &[char], spans: &[PhoneSpan], sr: u32, long_onse
         let final_phone = i + 1 == phones.len();
         let target = match phone {
             's' | 'C' if i == 0 && long_onset => 200,
+            'p' if final_phone && i > 0 && phones[i - 1] == 'J' => 120,
             'p' | 't' | 'k' if final_phone => 190,
             'r' | 'R' if final_phone => 100,
+            's' if i == 0 && phones.get(1) == Some(&'l') => 100,
             's' | 'S' | 'f' | 'x'
                 if i == 0 && phones.get(1).is_some_and(|&c| !selector::is_vowel_raw(c)) =>
             {
@@ -1440,7 +1473,13 @@ impl Phrase {
         let plain_question = matches!(
             self.chars.as_slice(),
             ['S', 't', 'o'] | ['k', 't', 'o'] | ['k', 'a', 'k'] | ['g', 'D', 'e']
-        );
+        ) || (english
+            && matches!(
+                self.chars.as_slice(),
+                ['x', 'a', 'J', ..] | ['v', 'E', 'r', ..]
+            )
+            && self.ends.get(2) == Some(&true)
+            && self.ends.iter().filter(|&&end| end).count() <= 4);
         let mut out = Vec::with_capacity(n);
         for (i, &time) in centers.iter().enumerate() {
             // Distances are in milliseconds from the nuclear accent. Align
@@ -1451,6 +1490,12 @@ impl Phrase {
             let mut height = base;
             if self.stress[i] {
                 height += if first == Some(i) { 22.0 } else { 16.0 };
+            }
+            if self.short_word == Some(WordContour::FinalStress)
+                && i < accent
+                && self.chars.last() == Some(&'R')
+            {
+                height -= 12.0;
             }
             if self.is_seg_end && last.is_some() {
                 if self.question && !plain_question {
@@ -1471,8 +1516,18 @@ impl Phrase {
                         {
                             216.0
                         }
+                        0 if self.short_word == Some(WordContour::FinalStress)
+                            && matches!(self.chars.last(), Some('R' | 'a')) =>
+                        {
+                            157.0
+                        }
                         0 if short => 178.0,
                         0 => 169.0,
+                        1 if self.chars[accent] == 'o'
+                            && matches!(&self.chars[accent + 1..], ['p', 'k' | 'K', ..]) =>
+                        {
+                            179.0
+                        }
                         1 if self.short_word == Some(WordContour::InitialStress) => 222.0,
                         1 => 185.0,
                         2 => 215.0,
@@ -1582,13 +1637,69 @@ impl Phrase {
                     _ => {}
                 }
             }
+            // After a long initial cluster, keep the first stressed vowel
+            // compact and allow the unstressed -уй glide to release.
+            if pi >= 2
+                && self.chars.get(pi - 2..pi + 2) == Some(&['d', 'r', 'a', 's'])
+                && self.stress[pi]
+            {
+                tgt = 865.0;
+            }
+            if self.chars[pi..] == ['s', 't', 'v', 'J', 'j'] {
+                tgt = 1170.0;
+            }
+            if self.chars.get(pi..pi + 4) == Some(&['v', 'J', 'j', 'T']) && left == b't' {
+                tgt = 230.0;
+            }
+            if cur == b'$' && left == b'T' && right == b'#' && pi >= 2 && self.chars[pi - 2] == 'j'
+            {
+                tgt = 1300.0;
+            }
             // A reduced final vowel can stand for both vowels of
             // -ние or -ния. Leave time for the preceding nasal.
             if cur == b'N' && right == b'$' && self.ends.get(pi + 1) == Some(&true) {
                 tgt = tgt.max(950.0);
             }
             if cur == b'$' && left == b'N' && word_end {
-                tgt = tgt.max(950.0);
+                tgt = tgt.max(if pi >= 2 && self.chars[pi - 2] == 'e' {
+                    if right == b'#' {
+                        2050.0
+                    } else {
+                        1300.0
+                    }
+                } else {
+                    950.0
+                });
+            }
+            if self.chars.get(pi + 1..pi + 3) == Some(&['N', '$']) && cur == b'e' {
+                tgt = tgt.max(920.0);
+            }
+            if cur == b'N'
+                && left == b'e'
+                && right == b'$'
+                && self.ends.get(pi + 1) == Some(&true)
+                && pi + 2 < self.chars.len()
+            {
+                tgt = 670.0;
+            }
+            // In a stop cluster, preserve the first closure and the
+            // unstressed vowel released by the second consonant.
+            if cur == b'k' && right == b'n' && word_start {
+                tgt = if left == b'#' { 570.0 } else { 1030.0 };
+            }
+            if cur == b'o' && left == b'n' && right == b'p' && !word_end {
+                tgt = 700.0;
+            }
+            if cur == b'p' && matches!(right, b'k' | b'K') && !word_end {
+                tgt = if right == b'K' { 1220.0 } else { 1050.0 };
+            }
+            if matches!(cur, b'@' | b'$')
+                && matches!(left, b'k' | b'K')
+                && right == b'#'
+                && pi >= 2
+                && self.chars[pi - 2] == 'p'
+            {
+                tgt = 1560.0;
             }
             if cur == b'T' && right == b'#' && self.chars.len() > 4 {
                 tgt = tgt.min(1450.0);
@@ -1599,6 +1710,26 @@ impl Phrase {
                 && self.chars[pi + 2] == '$'
             {
                 tgt = tgt.max(1000.0);
+            }
+            if self.english[pi] && cur == b'j' && left == b'a' {
+                tgt = tgt.min(390.0);
+            }
+            if self.english[pi] && cur == b'a' && right == b'j' {
+                tgt = tgt.min(750.0);
+            }
+            if self.short_word.is_some() {
+                match (left, cur, right) {
+                    (b'#', b'k', b'L') => tgt = 1000.0,
+                    (b'#', b's', b'l') => tgt = 1000.0,
+                    (b'#', b'^', b'k') => tgt = 570.0,
+                    (b'n', b'a', b'#') => tgt = 1450.0,
+                    (b'^', b'k', b'n') => tgt = 1200.0,
+                    (b'p', b'K', b'$') => tgt = 1100.0,
+                    (b'v', b'a', b'R') => tgt = 1250.0,
+                    (_, b'v', b'a') => tgt = 760.0,
+                    (b'@', b'T', b'#') => tgt = 1300.0,
+                    _ => {}
+                }
             }
             if pi == 0 && self.long_onset {
                 tgt = tgt.max(1900.0);
@@ -1794,6 +1925,33 @@ fn phrase_seed(ph: &Phrase) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn greeting_keeps_the_accent_on_a_and_a_reduced_vowel_after_soft_t() {
+        let dict = g2p::builtin_dictionary();
+        for text in ["Здравствуйте", "Здравствуйте, Анна.", "Здравствуйте!"]
+        {
+            let phrase = &parse_phrases(text, &dict)[0];
+            assert_eq!(phrase.chars.iter().collect::<String>(), "zdrastvJjT$");
+            assert!(phrase.stress[3]);
+            assert!(!phrase.stress[7] && !phrase.stress[10]);
+            assert!(phrase.duration(9, b'j', b'T', b'$') >= 1000.0);
+            assert!(phrase.duration(10, b'T', b'$', b'#') >= 1100.0);
+        }
+    }
+
+    #[test]
+    fn ui_words_keep_the_release_and_do_not_stretch_medial_endings() {
+        let dict = g2p::builtin_dictionary();
+        let button = &parse_phrases("Кнопка", &dict)[0];
+        assert!(button.duration(0, b'#', b'k', b'n') >= 500.0);
+        assert!(button.duration(5, b'k', b'@', b'#') >= 1400.0);
+        let solo = &parse_phrases("Выполнение", &dict)[0];
+        let joined = &parse_phrases("Выполнение команды", &dict)[0];
+        let i = solo.chars.len() - 1;
+        assert!(joined.duration(0, b'#', b'v', b'I') >= 850.0);
+        assert!(solo.duration(i, b'N', b'$', b'#') > joined.duration(i, b'N', b'$', b'k'));
+    }
 
     #[test]
     fn letter_glide_leaves_the_hold_to_the_vowel() {
@@ -2222,6 +2380,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                     left_context: if start > 0 { chars[start - 1] } else { '#' },
                     right_context: chars.get(end).copied().unwrap_or('#'),
                     starts_word: start == 0 || ends[start - 1],
+                    english: features[start..end].iter().map(|f| f.english).collect(),
                     english_count: features[start..end].iter().filter(|f| f.english).count(),
                     character_contour,
                     short_word,

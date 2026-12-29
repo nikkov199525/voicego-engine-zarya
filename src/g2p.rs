@@ -2740,6 +2740,14 @@ fn word_to_phones_ctx(
         w = cs.into_iter().collect();
     }
     w = w.replace("шепот", "шёпот").replace("желтый", "жёлтый");
+    if marked_stress.is_none() && w.starts_with("щелк") && stress == 0 {
+        w = w.replacen("щелк", "щёлк", 1);
+    }
+    // At the start of ввод and ввести the fricative has one release.
+    // Keep softness from the second letter. Do not merge across words.
+    if w.starts_with("вво") || w.starts_with("вве") || w.starts_with("ввё") {
+        w.remove(0);
+    }
     for (a, b) in [
         ("стл", "сл"),
         ("лнц", "нц"),

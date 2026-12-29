@@ -1,5 +1,18 @@
 use zarya_tts::g2p::{self, TargetItem};
 
+#[test]
+fn navigation_words_and_tactile_descriptions() {
+    assert_eq!(raw_lines("На ощупь"), ["#n^oWYP#"]);
+    assert_eq!(raw_lines("Ввод"), ["#vot#"]);
+    assert_eq!(raw_lines("ОК"), raw_lines("окей"));
+    assert_eq!(raw_lines("щелкните"), raw_lines("щёлкните"));
+    assert_eq!(raw_lines("Щелчок"), ["#W$lQOk#"]);
+    assert_eq!(raw_lines("Кнопка"), ["#knopk@#"]);
+    assert_eq!(raw_lines("Здравствуйте"), ["#zdrastvJjT$#"]);
+    assert_eq!(raw_lines("Здравствуй"), ["#zdrastvJj#"]);
+    assert!(raw_lines("Выполнение команды")[0].starts_with("#vIp"));
+}
+
 fn raw_lines(text: &str) -> Vec<String> {
     let dict = g2p::builtin_dictionary();
     let segs = g2p::text_to_segments(text, &dict);
