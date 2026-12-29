@@ -45,6 +45,37 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn pack_hints_fill_gaps_without_replacing_dictionary_or_context() {
+    let dir = temp_dir("pack_hints");
+    let path = dir.join("extra_stress.tsv");
+    let mut d = g2p::builtin_dictionary();
+    let old = d.stats();
+    let lock = raw_text("дверной замок", &d);
+    assert_eq!(d.merge_pack_stress(&dir).unwrap(), 0);
+    fs::write(&path, "мама\t2\nзамок\t1\nпёстрый\t2\nКалунари\t1\n").unwrap();
+    assert_eq!(d.merge_pack_stress(&dir).unwrap(), 1);
+    assert_eq!(d.merge_pack_stress(&dir).unwrap(), 0);
+    assert_eq!(d.stats().stress, old.stress + 1);
+    assert_eq!(raw_text("мама", &d), "#mam@#");
+    assert_eq!(raw_text("дверной замок", &d), lock);
+    assert_eq!(raw_text("калунари", &d), raw_text("ка́лунари", &d));
+    assert_ne!(raw_text("калунари", &d), raw_text("калунари́", &d));
+    d.load_str("калунари\t4").unwrap();
+    assert_eq!(raw_text("калунари", &d), raw_text("калунари́", &d));
+    assert_eq!(d.stats().stress, old.stress + 1);
+    for data in [
+        "куламор\t2\nмама\t0",
+        "куламор\t4",
+        "куламор\t2\nкуламор\t1",
+    ] {
+        fs::write(&path, data).unwrap();
+        assert!(d.merge_pack_stress(&dir).is_err());
+        assert_eq!(d.stats().stress, old.stress + 1);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn stress_override_changes_raw_phone() {
     let mut dict = g2p::builtin_dictionary();
     assert_eq!(raw_text("мама", &dict), "#mam@#");
