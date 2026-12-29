@@ -1417,6 +1417,8 @@ fn short_word_extension(phones: &[char], spans: &[PhoneSpan], sr: u32, long_onse
         let target = match phone {
             's' | 'C' if i == 0 && long_onset => 200,
             'p' if final_phone && i > 0 && phones[i - 1] == 'J' => 120,
+            't' if final_phone && i > 0 && phones[i - 1] == 'y' => 100,
+            't' if final_phone && i > 0 && phones[i - 1] == 'I' => 150,
             'p' | 't' | 'k' if final_phone => 190,
             'r' | 'R' if final_phone => 100,
             's' if i == 0 && phones.get(1) == Some(&'l') => 100,
@@ -1446,6 +1448,38 @@ enum CharacterContour {
 }
 
 impl Phrase {
+    // The nuclear pitch of a short label depends on the stressed
+    // vowel and its release. A final stop leaves less voiced time for
+    // the fall than a liquid or an additional unstressed syllable.
+    fn nuclear_pitch(&self, accent: usize, vowels_after: usize, single_accent: bool) -> f32 {
+        let nucleus = self.chars[accent];
+        let tail = &self.chars[accent + 1..];
+        if let Some(kind) = self.short_word {
+            match (vowels_after, nucleus, tail) {
+                (0, _, [.., 'R']) => return 157.0,
+                (0, 'i', ['s', 'k']) => return 237.0,
+                (0, 'u', ['T']) if self.chars.len() == 3 => return 246.0,
+                (0, 'o', [.., 'r']) => return 254.0,
+                (0, 'e', [.., 'Q']) => return 238.0,
+                (0, _, _) if kind == WordContour::Low && self.chars.len() >= 4 => return 167.0,
+                (0, _, _) if kind != WordContour::FinalStress => return 216.0,
+                (0, 'a', []) => return 157.0,
+                (1, _, ['Q', 't', _] | ['m', 'k', ..] | ['l', 'k', ..]) => return 272.0,
+                (1, _, ['x', '@', _] | ['$', 's', 'k']) | (1, 'a', ['t', '@']) => return 169.0,
+                _ => {}
+            }
+        }
+        match vowels_after {
+            0 if single_accent => 178.0,
+            0 => 169.0,
+            1 if nucleus == 'o' && matches!(tail, ['p', 'k' | 'K', ..]) => 179.0,
+            1 if self.short_word == Some(WordContour::InitialStress) => 222.0,
+            1 => 185.0,
+            2 => 215.0,
+            _ => 249.0,
+        }
+    }
+
     // The target drives the choice of recording. Its pitch movement within a
     // phone is retained, including the release of a stressed vowel.
     fn pitch_plan(&self, durations: &[f64]) -> Vec<crate::path_selection::Prosody> {
@@ -1465,21 +1499,26 @@ impl Phrase {
             .count();
         let last_vowel = self.chars.iter().rposition(|&p| selector::is_vowel_raw(p));
         let english = self.english_count == n;
-        let short = first == last;
+        let final_f0 = self.nuclear_pitch(accent, vowels_after, first == last);
         let last_word_start = self.ends[..n - 1]
             .iter()
             .rposition(|&end| end)
             .map_or(0, |i| i + 1);
-        let plain_question = matches!(
-            self.chars.as_slice(),
-            ['S', 't', 'o'] | ['k', 't', 'o'] | ['k', 'a', 'k'] | ['g', 'D', 'e']
-        ) || (english
+        let wh_opening = self.starts_word
+            && english
+            && self.ends.get(2) == Some(&true)
             && matches!(
                 self.chars.as_slice(),
                 ['x', 'a', 'J', ..] | ['v', 'E', 'r', ..]
-            )
-            && self.ends.get(2) == Some(&true)
-            && self.ends.iter().filter(|&&end| end).count() <= 4);
+            );
+        let plain_question = matches!(
+            self.chars.as_slice(),
+            ['S', 't', 'o'] | ['k', 't', 'o'] | ['k', 'a', 'k'] | ['g', 'D', 'e']
+        ) || (wh_opening
+            && matches!(
+                &self.chars[last_word_start..],
+                ['j', 'U'] | [.., 'a', 'j', 'l']
+            ));
         let mut out = Vec::with_capacity(n);
         for (i, &time) in centers.iter().enumerate() {
             // Distances are in milliseconds from the nuclear accent. Align
@@ -1502,42 +1541,36 @@ impl Phrase {
                     let rise = ((delta + 145.0) / 145.0).clamp(0.0, 1.0);
                     let fall = if vowels_after == 0 {
                         0.0
+                    } else if !english {
+                        // Keep the rise across the following sonorant.
+                        // With several unstressed vowels the fall spans them.
+                        let release =
+                            (centers[last_vowel.unwrap_or(accent)] - centers[accent]) * 0.1;
+                        ((delta - 75.0) / (release - 75.0).max(85.0)).clamp(0.0, 1.0)
                     } else {
                         ((delta - 35.0) / 130.0).clamp(0.0, 1.0)
                     };
                     let peak = if vowels_after == 0 { 320.0 } else { 333.0 };
                     let pre = if i < accent { height + 9.0 } else { base };
-                    height = pre + (peak - pre) * rise + (175.0 - peak) * fall;
-                } else {
-                    let final_f0 = match vowels_after {
-                        0 if self.short_word == Some(WordContour::Low) && n >= 4 => 167.0,
-                        0 if self.short_word.is_some()
-                            && self.short_word != Some(WordContour::FinalStress) =>
-                        {
-                            216.0
-                        }
-                        0 if self.short_word == Some(WordContour::FinalStress)
-                            && matches!(self.chars.last(), Some('R' | 'a')) =>
-                        {
-                            157.0
-                        }
-                        0 if short => 178.0,
-                        0 => 169.0,
-                        1 if self.chars[accent] == 'o'
-                            && matches!(&self.chars[accent + 1..], ['p', 'k' | 'K', ..]) =>
-                        {
-                            179.0
-                        }
-                        1 if self.short_word == Some(WordContour::InitialStress) => 222.0,
-                        1 => 185.0,
-                        2 => 215.0,
-                        _ => 249.0,
+                    let tail = if !english && vowels_after > 0 {
+                        200.0
+                    } else {
+                        175.0
                     };
+                    height = pre + (peak - pre) * rise + (tail - peak) * fall;
+                } else {
                     let fall = ((delta + 160.0) / 160.0).clamp(0.0, 1.0);
                     let tail = (delta / (115.0 * vowels_after.max(1) as f32)).clamp(0.0, 1.0);
                     height += fall * (final_f0 - height);
                     height += tail * (166.0 - height);
                 }
+            }
+            if self.question && wh_opening && i < 3 && last_word_start > 0 {
+                height = if self.chars[0] == 'x' && i == 1 {
+                    176.0
+                } else {
+                    198.0
+                };
             }
             let final_word = self.is_seg_end && i >= last_word_start;
             out.push(crate::path_selection::Prosody {
@@ -1555,6 +1588,60 @@ impl Phrase {
             });
         }
         out
+    }
+
+    // Isolated labels often have one or two vowels. The onset and
+    // release account for much of the word, so adjust their targets
+    // before unit selection, independently of connected speech.
+    fn short_word_ticks(&self, target: f64, left: u8, cur: u8, right: u8) -> f64 {
+        match (left, cur, right) {
+            (b'#', b'd', b'V') => 1650.0,
+            (b'#', b'D', b'i') => 1760.0,
+            (b'S', b'R', b'i') => 870.0,
+            (b'D', b'i', b's') => 620.0,
+            (b'V', b'e', b'R') => 900.0,
+            (b'k', b'L', b'U') => 430.0,
+            (b'L', b'U', b'Q') => 945.0,
+            (b'#', b'^', b't') if self.chars.get(2) == Some(&'V') => 600.0,
+            (b'V', b'e', b't') => 1020.0,
+            (b'#', b'R', b'e') => 530.0,
+            (b'#', b'T', b'e') if self.chars.get(2) == Some(&'k') => 1000.0,
+            (b'#', b'T', b'e') => 760.0,
+            (b'#', b'V', b'i') => 540.0,
+            (b'V', b'i', b'd') => 810.0,
+            (b'Z', b'I', b't') => 510.0,
+            (b'I', b't', b'#') => 1540.0,
+            (b'p', b'o', b'Q') => 880.0,
+            (b'o', b'Q', b't') => 1340.0,
+            (b'Q', b't', b'@') => 820.0,
+            (b'T', b'e', b'k') => 450.0,
+            (b'k', b's', b't') => 1100.0,
+            (b'R', b'e', b'Q') => 1120.0,
+            (b'e', b'Q', b'#') => 1320.0,
+            (b'M', b'$', b'N') => 730.0,
+            (b'^', b't', b'V') => 1380.0,
+            (b'o', b'L', b'#') => 590.0,
+            (b'k', b'o', b't') => 910.0,
+            (b'o', b't', b'#') if self.chars.len() == 3 => 2090.0,
+            (b't', b'@', b'#') => 1400.0,
+            (b'R', b'O', b't') => 1200.0,
+            (b'k', b'L', b'Y') => 330.0,
+            (b'Y', b'Q', b'i') => 1820.0,
+            (b'y', b't', b'#') => 1020.0,
+            (b'v', b'y', b'x') => 660.0,
+            (b'y', b'x', b'@') => 1110.0,
+            (b'r', b'@', b'T') => 760.0,
+            (b'#', b'k', b'L') if self.chars.get(2) == Some(&'U') => 1000.0,
+            (b'#', b's', b'l') => 1000.0,
+            (b'#', b'^', b'k') => 570.0,
+            (b'n', b'a', b'#') => 1450.0,
+            (b'^', b'k', b'n') => 1200.0,
+            (b'p', b'K', b'$') => 1100.0,
+            (b'v', b'a', b'R') => 1250.0,
+            (_, b'v', b'a') => 760.0,
+            (b'@', b'T', b'#') => 1300.0,
+            _ => target,
+        }
     }
 
     fn duration(&self, pi: usize, left: u8, cur: u8, right: u8) -> f64 {
@@ -1605,6 +1692,21 @@ impl Phrase {
                 (b'#', b'E', b's') => tgt = 1750.0,
                 (b'E', b's', b'#') => tgt = 2550.0,
                 (b'#', b'E', b'l') | (b'E', b'l', b'#') => tgt = 1400.0,
+                _ => {}
+            }
+        }
+        if matches!(self.character_contour, Some(CharacterContour::Other)) {
+            match (left, cur, right) {
+                (b'#', b'z', b'V' | b'n') => tgt = 1170.0,
+                (b'V', b'O', b'z') => tgt = 1000.0,
+                (b'O', b'z', b'd') => tgt = 400.0,
+                (b'Q', b'k', b'@') => tgt = 1010.0,
+                (b'k', b'Q', b'$') => tgt = 1420.0,
+                (b'$', b's', b'l') => tgt = 1280.0,
+                (b'a', b'k', b'Q') => tgt = 350.0,
+                (b'Q', b'$', b's') => tgt = 400.0,
+                (b'z', b'n', b'a') => tgt = 490.0,
+                (b's', b'l', b'a') => tgt = 320.0,
                 _ => {}
             }
         }
@@ -1717,19 +1819,29 @@ impl Phrase {
             if self.english[pi] && cur == b'a' && right == b'j' {
                 tgt = tgt.min(750.0);
             }
-            if self.short_word.is_some() {
+            if self.question && self.english[pi] {
                 match (left, cur, right) {
-                    (b'#', b'k', b'L') => tgt = 1000.0,
-                    (b'#', b's', b'l') => tgt = 1000.0,
-                    (b'#', b'^', b'k') => tgt = 570.0,
-                    (b'n', b'a', b'#') => tgt = 1450.0,
-                    (b'^', b'k', b'n') => tgt = 1200.0,
-                    (b'p', b'K', b'$') => tgt = 1100.0,
-                    (b'v', b'a', b'R') => tgt = 1250.0,
-                    (_, b'v', b'a') => tgt = 760.0,
-                    (b'@', b'T', b'#') => tgt = 1300.0,
+                    (b'x', b'a', b'J') if pi == 1 => tgt = 600.0,
+                    (b'v', b'E', b'r') if pi == 1 => tgt = 540.0,
+                    (b'r', b'j', b'U') if pi + 2 == self.chars.len() => tgt = 310.0,
+                    (b'r', b'j', b'U') => tgt = 870.0,
+                    (b'd', b'E', b'j') => tgt = 1280.0,
+                    (b'E', b'j', b'#') => tgt = 1120.0,
+                    (b'E', b'j', b'm') => tgt = 680.0,
+                    (b'u', b'j', b'U') => tgt = 240.0,
                     _ => {}
                 }
+            }
+            if self.question && right == b'#' && !self.english[pi] {
+                match (left, cur) {
+                    (b'L', b'$') => tgt = 1830.0,
+                    (b'C', b'O') => tgt = 930.0,
+                    (b'e', b'C') => tgt = 1430.0,
+                    _ => {}
+                }
+            }
+            if self.short_word.is_some() {
+                tgt = self.short_word_ticks(tgt, left, cur, right);
             }
             if pi == 0 && self.long_onset {
                 tgt = tgt.max(1900.0);
@@ -1772,7 +1884,8 @@ impl Phrase {
         let english_fraction = self.english_count as f32 / self.chars.len().max(1) as f32;
         // The accented English inventory uses shorter approximated phone
         // sequences. Give them a modest additional articulation time.
-        (user_rate * self.articulation / (1.0 + 0.055 * english_fraction)).clamp(0.4, 4.0)
+        let stretch = if self.question { 0.02 } else { 0.055 };
+        (user_rate * self.articulation / (1.0 + stretch * english_fraction)).clamp(0.4, 4.0)
     }
 }
 
@@ -1925,6 +2038,42 @@ fn phrase_seed(ph: &Phrase) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn russian_cluster_links_to_a_voiced_letter_only_without_a_break() {
+        let dict = g2p::builtin_dictionary();
+        for (text, expected) in [
+            ("Диск D", "DizgDi"),
+            ("Вход V", "fxotVi"),
+            ("Диск, D", "Disk"),
+            ("Диск C", "DiskCi"),
+        ] {
+            let phrase = &parse_phrases(text, &dict)[0];
+            assert_eq!(phrase.chars.iter().collect::<String>(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn rising_questions_keep_the_nucleus_on_the_final_content_word() {
+        let dict = g2p::builtin_dictionary();
+        for (text, rising) in [
+            ("How are you?", false),
+            ("How are you today?", true),
+            ("Where is the menu?", true),
+            ("What is your name?", true),
+        ] {
+            let phrase = &parse_phrases(text, &dict)[0];
+            let plan = phrase.pitch_plan(&vec![800.0; phrase.chars.len()]);
+            let accent = plan.iter().rfind(|p| p.stressed).unwrap();
+            assert_eq!(accent.rising, rising, "{text}");
+            assert_eq!(accent.pitch > 300.0, rising, "{text}");
+        }
+        let phrase = &parse_phrases("Сколько времени?", &dict)[0];
+        let plan = phrase.pitch_plan(&vec![750.0; phrase.chars.len()]);
+        let accent = plan.iter().rposition(|p| p.stressed).unwrap();
+        assert!(plan[accent + 1].pitch > 300.0);
+        assert!(plan.last().unwrap().pitch < 230.0);
+    }
 
     #[test]
     fn greeting_keeps_the_accent_on_a_and_a_reduced_vowel_after_soft_t() {
@@ -2252,7 +2401,7 @@ fn character_profile(symbol: Option<char>) -> (Option<CharacterContour>, f32) {
         ) => 0.82,
         Some(
             'н' | 'n' | '3' | '4' | '6' | '9' | 'г' | 'д' | 'я' | 'ц' | 'l' | '1' | '2' | '!' | '%'
-            | '=' | '\\' | '/' | '<' | '>' | '?' | '#' | '-' | '*' | ')' | ']' | '{' | '}' | '\'',
+            | '=' | '\\' | '/' | '<' | '>' | '?' | '-' | ')' | ']' | '{' | '}' | '\'',
         ) => 0.94,
         Some('а' | 'о' | 'у' | 'э' | 'к' | 'л' | 'п' | 'e' | 'p') => 1.00,
         Some('и') => 1.02,
@@ -2324,6 +2473,10 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                     &ends[run_start..run_end],
                     language,
                 );
+                if !language && run_end < chars.len() && features[run_end].spelled.is_some() {
+                    let next = chars[run_end];
+                    g2p::voice_before_initial(&mut chars[run_start..run_end], next);
+                }
                 run_start = run_end;
             }
             let mut start = 0;

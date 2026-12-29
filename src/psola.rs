@@ -620,6 +620,14 @@ pub(crate) fn scale_character(
     scale_timeline(x, sr, rate, Some((speech, user_rate)), out);
 }
 
+// Correlation alone rates a faint remnant of a consonant as highly as
+// the original attack. Use the energy mismatch to break that ambiguity.
+fn overlap_score(dot: f64, a: f64, b: f64, distance: usize, search: usize) -> f64 {
+    let norm = (a * b + 1.0).sqrt();
+    let level = (2.0 * norm / (a + b + 2.0)).min(1.0);
+    dot / norm - 0.18 * (1.0 - level) - 0.035 * distance as f64 / search.max(1) as f64
+}
+
 /// Rank offsets on a low-pass, quarter-rate grid, then refine at half and
 /// full rate. This leaves enough budget to compare every sample at the cut.
 fn align_overlap(
@@ -649,8 +657,7 @@ fn align_overlap(
                 ea += a * a;
                 eb += b * b;
             }
-            let score = dot / (ea * eb + 1.0).sqrt()
-                - 0.01 * offset.abs_diff(expected) as f64 / search as f64;
+            let score = overlap_score(dot, ea, eb, offset.abs_diff(expected), search);
             if score > score_max {
                 best = offset;
                 score_max = score;
@@ -682,6 +689,8 @@ fn align_short(
             ea += a * a;
             eb += b * b;
         }
+        // A low-energy onset beside a pause is easy to skip. When
+        // searching every phase, keep the full normalized correlation.
         let score =
             dot / (ea * eb + 1.0).sqrt() - 0.01 * offset.abs_diff(expected) as f64 / search as f64;
         if score > score_max {
@@ -1479,6 +1488,16 @@ mod tests {
         }
         let f = crossings as f32 * sr as f32 / out.len() as f32;
         assert!(f > 220.0 && f < 280.0, "f0 {f}");
+    }
+
+    #[test]
+    fn overlap_prefers_a_matching_attack_to_a_quiet_copy() {
+        let pulse = [40, -110, 75, 120, -150, 90, 130, -40, 100, -60, 170, -130];
+        let mut input = vec![0; 48];
+        input[4..16].copy_from_slice(&pulse.map(|x| x / 10));
+        input[28..40].copy_from_slice(&pulse);
+        assert_eq!(align_overlap(&pulse, &input, 4, 36, 32), 28);
+        assert_eq!(align_overlap(&[0; 12], &[0; 48], 4, 36, 32), 4);
     }
 
     #[test]

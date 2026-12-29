@@ -205,7 +205,7 @@ fn english_and_mixed_text_preserve_words() {
     assert!(mixed.contains("sET$ns"));
     assert!(mixed.ends_with("saJnt#"));
     assert!(raw_one("Ctrl+S").contains("Es"));
-    assert!(raw_one("README.md").contains("toQk"));
+    assert_eq!(raw_one("README.md"), "#RidMi#|#Em#|#Di#");
     assert!(raw_one("Keyboard firmware").len() > 10);
     assert!(raw_one("HTTP").len() > 6);
 }
@@ -420,11 +420,11 @@ fn technical_names_and_numbers_stay_in_one_phrase() {
     assert_eq!(raw_lines("C:\\Users\\Public"), raw_lines("C: Users Public"));
     let filename = raw_lines("test-v2.zip");
     assert_eq!(filename.len(), 1);
-    assert!(filename[0].contains("toQk"));
+    assert_eq!(filename, ["#tEstVidva#|#wip#"]);
     assert_eq!(raw_lines("info@example.org").len(), 1);
     assert_eq!(raw_lines("версия 1.2.3").len(), 1);
     assert_eq!(raw_one("версия 2.4.1"), raw_one("версия два четыре один"));
-    assert_eq!(raw_one("версия 1.02"), raw_one("версия один ноль два"));
+    assert_eq!(raw_one("версия 1.02"), raw_one("версия один, ноль два"));
     assert_eq!(
         raw_one("IP 10.0.0.1"),
         raw_one("IP десять точка ноль точка ноль точка один")
@@ -451,6 +451,56 @@ fn technical_names_and_numbers_stay_in_one_phrase() {
         raw_one("Save 15% today"),
         raw_one("Save пятнадцать процентов today")
     );
+}
+
+#[test]
+fn file_extensions_and_mail_keep_distinct_boundaries() {
+    let dict = g2p::builtin_dictionary();
+    let gaps = |text| {
+        let segments = g2p::text_to_segments(text, &dict);
+        assert_eq!(segments.len(), 1, "{text}");
+        segments[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TargetItem::PauseMs(ms) => Some(*ms),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for text in ["file.txt", "данные.txt", "report.TXT", "2025.txt"] {
+        assert_eq!(gaps(text), [200, 260, 260], "{text}");
+        assert!(raw_one(text).ends_with("|#Ti#|#Eks#|#Ti#"), "{text}");
+    }
+    assert_eq!(gaps("версия 1.02"), [200]);
+    assert_eq!(gaps("Version 2.15"), [200]);
+    assert_eq!(gaps("Версия 1.2"), []);
+    assert_eq!(gaps("Версия 1.2.3"), []);
+    assert_eq!(gaps("test@mail.ru"), [140, 260, 260, 260]);
+    assert_eq!(raw_one("user.name@example.org").matches("toQk").count(), 2);
+    assert_eq!(
+        raw_one("данные.txt test@mail.ru").matches("toQk").count(),
+        1
+    );
+    assert_eq!(raw_one("a.unlisted").matches("toQk").count(), 1);
+    assert_eq!(
+        raw_one("Version 3.14"),
+        raw_one("Version три, четырнадцать")
+    );
+}
+
+#[test]
+fn perfective_and_imperfective_have_different_stress() {
+    for (word, marked) in [
+        ("продолжи", "продо́лжи"),
+        ("продолжил", "продо́лжил"),
+        ("продолжила", "продо́лжила"),
+        ("продолжили", "продо́лжили"),
+        ("продолжило", "продо́лжило"),
+        ("продолжала", "продолжа́ла"),
+    ] {
+        assert_eq!(raw_one(word), raw_one(marked), "{word}");
+    }
 }
 
 #[test]

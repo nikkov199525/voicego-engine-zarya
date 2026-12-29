@@ -2544,6 +2544,22 @@ pub(crate) fn apply_word_voicing(cs: &mut [char], ends: &[bool], english: bool) 
     }
 }
 
+// Across a language switch, let a voiced stop in a letter name
+// carry its voicing back through the preceding Russian cluster.
+pub(crate) fn voice_before_initial(cs: &mut [char], next: char) {
+    if !is_voiced_raw(next) || matches!(next, 'v' | 'V') {
+        return;
+    }
+    for ch in cs.iter_mut().rev() {
+        if !is_obstruent_raw(*ch) || matches!(*ch, 'v' | 'V') {
+            break;
+        }
+        if let Some(voiced) = raw_voice(*ch) {
+            *ch = voiced;
+        }
+    }
+}
+
 /// String-slice wrapper used by external callers/tests.
 pub fn apply_voicing_raw(phones: &mut Vec<String>) {
     let mut cs: Vec<char> = phones.iter().filter_map(|s| s.chars().next()).collect();
@@ -3390,6 +3406,22 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
     let mut segments: Vec<PlannedSegment> = Vec::new();
     let mut tokens: Vec<Tok> = Vec::new();
 
+    fn spell_abbreviation(word: &str, dict: &Dictionary) -> bool {
+        word.len() > 1
+            && word.bytes().all(|b| b.is_ascii_alphabetic())
+            && !dict
+                .words
+                .get(&word.to_ascii_lowercase())
+                .is_some_and(|entry| entry.phones.is_some())
+            && (word.bytes().all(|b| b.is_ascii_uppercase())
+                || !word.bytes().any(|b| {
+                    matches!(
+                        b.to_ascii_lowercase(),
+                        b'a' | b'e' | b'i' | b'o' | b'u' | b'y'
+                    )
+                }))
+    }
+
     fn build_segment(
         tokens: &mut Vec<Tok>,
         dict: &Dictionary,
@@ -3482,8 +3514,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 TokKind::Word(w) => Some(w.clone()),
                 _ => None,
             });
-            // Separate successive product and version fields. A version
-            // number itself stays together, including dotted components.
+            // Separate successive product and version fields.
             let pause = if matches!(kind, TokKind::Number { .. } | TokKind::Version(_))
                 && next_word.as_deref().is_some_and(|s| {
                     matches!(
@@ -3556,9 +3587,12 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     let ip = prev_word
                         .as_deref()
                         .is_some_and(|s| s.eq_ignore_ascii_case("ip"));
+                    let major_minor = components.len() == 2 && components[1].len() > 1;
                     for (i, value) in components.iter().enumerate() {
                         if i > 0 && ip {
                             expanded.push("точка".into());
+                        } else if i > 0 && major_minor {
+                            field_boundaries.push((expanded.len(), 200));
                         }
                         if let Some(number) = value
                             .parse::<u64>()
@@ -3606,7 +3640,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                             || field < 10
                             || prev_word.as_deref().is_some_and(|s| s.is_ascii())
                         {
-                            field_boundaries.push(expanded.len());
+                            field_boundaries.push((expanded.len(), 140));
                         }
                         if field < 10 {
                             expanded.push(units_word(dict, 0, false));
@@ -3622,24 +3656,14 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 TokKind::Decimal { int, frac } => decimal_words(dict, int, &frac, &mut expanded),
             }
             for (word_idx, w) in expanded.into_iter().enumerate() {
-                if field_boundaries.contains(&word_idx) {
-                    items.push(TargetItem::PauseMs(140));
+                if let Some(&(_, ms)) = field_boundaries.iter().find(|&&(at, _)| at == word_idx) {
+                    items.push(TargetItem::PauseMs(ms));
                     features.push(PhoneFeatures::default());
                 }
                 let english_key = w.to_ascii_lowercase();
-                let spell_abbreviation = w.len() > 1
-                    && w.bytes().all(|b| b.is_ascii_alphabetic())
-                    && !dict
-                        .words
-                        .get(&english_key)
-                        .is_some_and(|entry| entry.phones.is_some())
-                    && (w.bytes().all(|b| b.is_ascii_uppercase())
-                        || !english_key
-                            .bytes()
-                            .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')));
-                if spell_abbreviation {
+                if spell_abbreviation(&w, dict) {
                     for (letter_index, letter) in w.chars().enumerate() {
-                        if letter_index > 0 && prev_surface.as_deref() != Some("точка") {
+                        if letter_index > 0 {
                             items.push(TargetItem::PauseMs(260));
                             features.push(PhoneFeatures::default());
                         }
@@ -3692,6 +3716,17 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 let ph = word_to_phones_ctx(&w, dict, previous_word, prev, next);
                 let latin = w.bytes().any(|b| b.is_ascii_alphabetic());
                 let initialism = matches!(english_key.as_str(), "nvda" | "cpu" | "gpu" | "usb");
+                let spelled = if latin
+                    && w.len() == 1
+                    && !dict
+                        .words
+                        .get(&english_key)
+                        .is_some_and(|e| e.phones.is_some())
+                {
+                    english_key.chars().next()
+                } else {
+                    None
+                };
                 let n = ph.len();
                 for (pi, (sym, stressed)) in ph.into_iter().enumerate() {
                     let last = pi + 1 == n;
@@ -3703,7 +3738,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                         english: latin,
                         initialism,
                         stressed,
-                        spelled: None,
+                        spelled,
                     });
                 }
             }
@@ -3726,6 +3761,8 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
 
     let bytes = text.as_bytes();
     let mut i = 0usize;
+    let mut address_end = 0;
+    let mut email = false;
     while i < bytes.len() {
         let c = text[i..].chars().next().unwrap();
         if c.is_ascii_digit() {
@@ -3768,7 +3805,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 }
             }
             let version_context = tokens.last().is_some_and(|t| matches!(&t.kind,
-                TokKind::Word(w) if matches!(w.to_ascii_lowercase().as_str(), "версия" | "version" | "build" | "сборка" | "ip" | "usb" | "file" | "test" | "android" | "windows" | "python" | "chrome")));
+                TokKind::Word(w) if matches!(w.to_ascii_lowercase().as_str(), "версия" | "версии" | "номер" | "version" | "build" | "сборка" | "ip" | "usb" | "file" | "test" | "android" | "windows" | "python" | "chrome")));
             let (kind, next) = parse_numeric_at(&text, i, version_context, true);
             tokens.push(Tok {
                 kind,
@@ -3816,6 +3853,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     i += 1;
                 } else if is_latin
                     && nc == '-'
+                    && !matches!(bytes.get(i + 1..i + 3), Some([b'v' | b'V', b'0'..=b'9']))
                     && text[i + 1..]
                         .chars()
                         .next()
@@ -3917,7 +3955,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
             }
             ':' if matches!(after, Some('\\' | '/')) => {
                 if let Some(last) = tokens.last_mut() {
-                    last.pause_after = last.pause_after.max(140);
+                    last.pause_after = last.pause_after.max(200);
                 }
             }
             // In Windows paths, a backslash delimits components. Explicit
@@ -3941,7 +3979,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 }
                 tokens.push(Tok {
                     kind: TokKind::Word("эт".into()),
-                    pause_after: 140,
+                    pause_after: 260,
                 });
             }
             '<' | '>' | '!' if after == Some('=') => {
@@ -4017,37 +4055,64 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     last.pause_after = last.pause_after.max(260);
                 }
             }
-            '.' if text[..i - 1]
-                .chars()
-                .next_back()
-                .is_some_and(|p| p.is_ascii_alphanumeric())
-                && text[i..]
-                    .chars()
-                    .next()
-                    .is_some_and(|n| n.is_ascii_alphabetic()) =>
+            '.' if before.is_some_and(char::is_alphanumeric)
+                && after.is_some_and(|n| n.is_ascii_alphabetic()) =>
             {
-                if let Some(last) = tokens.last_mut() {
-                    last.pause_after = last.pause_after.max(140);
-                }
-                // Keep dots in e-mail addresses and file names. Domain
-                // labels in running text are separated by a short break.
                 let suffix = text[i..]
                     .split(|c: char| !c.is_ascii_alphabetic())
                     .next()
                     .unwrap_or_default();
-                if matches!(
-                    suffix.to_ascii_lowercase().as_str(),
-                    "org" | "com" | "net" | "ru" | "io" | "edu" | "gov"
-                ) && !text[..i]
-                    .split_whitespace()
-                    .next_back()
-                    .is_some_and(|s| s.contains('@'))
-                {
+                // Scan each address once, even with many dotted labels.
+                if i > address_end {
+                    let delimiter =
+                        |ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '<' | '>');
+                    let start = text[..i].rfind(delimiter).unwrap_or(0);
+                    address_end = i + text[i..].find(delimiter).unwrap_or(text.len() - i);
+                    email = text[start..address_end].contains('@');
+                }
+                // The dot in a mail address is spoken. Common extensions
+                // and domain labels get a single separating pause.
+                let extension = !email
+                    && ((suffix.len() <= 5 && spell_abbreviation(suffix, dict))
+                        || matches!(
+                            suffix.to_ascii_lowercase().as_str(),
+                            "org"
+                                | "com"
+                                | "net"
+                                | "ru"
+                                | "io"
+                                | "edu"
+                                | "gov"
+                                | "zip"
+                                | "log"
+                                | "ini"
+                                | "exe"
+                                | "pdf"
+                                | "html"
+                                | "json"
+                                | "doc"
+                                | "docx"
+                                | "png"
+                                | "jpg"
+                                | "wav"
+                                | "apk"
+                        ));
+                let gap = if email {
+                    260
+                } else if extension {
+                    200
+                } else {
+                    140
+                };
+                if let Some(last) = tokens.last_mut() {
+                    last.pause_after = last.pause_after.max(gap);
+                }
+                if extension {
                     continue;
                 }
                 tokens.push(Tok {
                     kind: TokKind::Word("точка".into()),
-                    pause_after: 140,
+                    pause_after: gap,
                 });
             }
             '…' => {
