@@ -369,6 +369,26 @@ fn spelling_breaks_and_dictionary_pronunciations() {
 }
 
 #[test]
+fn product_numbers_and_version_fields_keep_their_own_rhythm() {
+    assert_eq!(
+        raw_one("Windows 10 version 22"),
+        raw_one("Windows десять, version двадцать два")
+    );
+    assert_eq!(
+        raw_one("Android 14 Сборка 3.4"),
+        raw_one("Android четырнадцать, сборка три четыре")
+    );
+    assert!(!raw_one("Version 3.1.4").contains('|'));
+    assert!(!raw_one("10 version updates").contains('|'));
+    assert_eq!(raw_one("Порт COM3 открыт"), raw_one("Порт ком три открыт"));
+    assert_eq!(raw_one("SIM 2"), raw_one("сим два"));
+    assert_eq!(raw_one("COM1"), "#kom^Din#");
+    assert!(raw_one("LPT1").contains('|'));
+    assert_eq!(raw_one("рыцарские замки"), raw_one("рыцарские за́мки"));
+    assert_eq!(raw_one("сменить замки"), raw_one("сменить замки́"));
+}
+
+#[test]
 fn technical_names_and_numbers_stay_in_one_phrase() {
     assert_eq!(raw_lines("C:\\Users\\Public"), raw_lines("C: Users Public"));
     let filename = raw_lines("test-v2.zip");
