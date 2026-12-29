@@ -132,6 +132,13 @@ between English words. Isolated symbols use their full spoken names. In
 running text operators and units depend on their neighbors, so `5*2` and
 `*` use different readings.
 
+In a filename such as `отчёт.txt`, a short pause separates the basename from
+the individually spoken letters T, X and T. Common extensions and domain
+labels also use a pause. Email addresses and explicit IP addresses retain
+spoken dots. In a two-part version like `версия 1.02`, the voice pauses
+before the two-digit minor version and reads the leading zero. Short fields
+such as `1.2` and longer version sequences such as `1.2.3` stay together.
+
 A voice pack may supply `extra_stress.tsv` beside `meta.tsv`. This optional
 file fills gaps in Russian stress without replacing existing pronunciations,
 homographs or user entries. See [the format](docs/DICTIONARIES.md).
