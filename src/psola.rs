@@ -5,8 +5,8 @@
 //! cycles. Noise and stop releases use a short overlap without prediction.
 //! Pitch adjustments use TD-PSOLA.
 //! Hann-windowed source epochs are placed on the target epoch grid and the
-//! window weights are normalized, so duration is preserved while F0 follows
-//! the requested contour.
+//! overlap is normalized with a lower bound on the divisor. Duration is
+//! preserved while F0 follows the requested contour.
 
 use crate::simd;
 
@@ -992,13 +992,13 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
     sc.acc.resize(n, 0.0);
     sc.wsum.clear();
     sc.wsum.resize(n, 0.0);
-    let hi_bound = n as f32;
     // Generate the source and output pulse trains per voiced region. The
     // first output epoch is anchored to the source; noise-only spans keep
     // their original waveform and no synthetic epoch crosses a long gap.
     let mut region = 0;
     while region < n {
         while region < n && sc.vconf[region] < 0.30 {
+            sc.vconf[region] = 0.0;
             region += 1;
         }
         if region == n {
@@ -1011,11 +1011,13 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
         let end = region;
         let (period, _) = track.at(start as f32);
         if end - start < period as usize {
+            sc.vconf[start..end].fill(0.0);
             continue;
         }
         sc.marks.clear();
         let first = find_epoch(&sc.lp, start as f32 + 0.5 * period, period, n).max(start);
         if first >= end {
+            sc.vconf[start..end].fill(0.0);
             continue;
         }
         sc.marks.push(first);
@@ -1033,7 +1035,12 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
             sc.marks.push(next);
             previous = next;
         }
+        // Fade only at the two boundaries of a voiced run. At low pitch
+        // the overlap of two consecutive windows can approach zero even
+        // inside a sustained vowel. Reintroducing the input there adds a
+        // second, unshifted pulse between every pair of output epochs.
         let mut t = first as f32;
+        let mut last = first;
         let mut mark_index = 0usize;
         while t < end as f32 {
             let ts = t / sr as f32;
@@ -1049,50 +1056,59 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
                 mark_index += 1;
             }
             let epoch = sc.marks[mark_index];
-            let wlen = ((per * 2.0).round() as usize).clamp(16, sr as usize / 25);
+            // On a deep downward shift a two-period grain no longer
+            // overlaps its neighbours. Widen it gradually, keeping both
+            // adjacent source pulses outside the window. Moderate changes
+            // use the recorded samples directly.
+            let widen = ((0.75 - fac) * 4.0).clamp(0.0, 1.0);
+            let step = 1.0 - 0.18 * widen;
+            let wlen = ((2.0 * per / step).round() as usize).clamp(16, sr as usize / 25);
             let half = wlen / 2;
             hann_weights(wlen, &mut sc.hann);
+            let center = t.floor() as usize;
+            last = center;
+            let dst = center.saturating_sub(half);
+            let skip = half.saturating_sub(center);
+            let len = (wlen - skip).min(n - dst);
             sc.src_win.clear();
-            sc.src_win.resize(wlen, 0);
-            for i in 0..wlen {
-                let si = epoch as isize - half as isize + i as isize;
-                if si >= 0 && (si as usize) < n {
-                    sc.src_win[i] = x[si as usize];
-                }
-            }
-            let out_start = t - half as f32;
-            // Batch the valid window range through the runtime-dispatched SIMD
-            // overlap-add kernel (scalar fallback when unsupported).
-            let mut i0 = 0usize;
-            while i0 < wlen && out_start + (i0 as f32) < 0.0 {
-                i0 += 1;
-            }
-            let mut i1 = wlen;
-            while i1 > i0 && out_start + ((i1 - 1) as f32) >= hi_bound {
-                i1 -= 1;
-            }
-            if i0 < i1 {
-                let base = (out_start + i0 as f32) as usize;
-                let len = i1 - i0;
-                if base + len <= n {
-                    simd::mix_add_f32_and_wsum(
-                        &mut sc.acc[base..base + len],
-                        &mut sc.wsum[base..base + len],
-                        &sc.src_win[i0..i1],
-                        &sc.hann[i0..i1],
-                    );
-                } else {
-                    for i in i0..i1 {
-                        let oi = (out_start + i as f32) as usize;
-                        if oi < n {
-                            let w = sc.hann[i];
-                            sc.acc[oi] += sc.src_win[i] as f32 * w;
-                            sc.wsum[oi] += w;
-                        }
+            sc.src_win.resize(len, 0);
+            if widen == 0.0 {
+                let offset = half - skip;
+                let pad = offset.saturating_sub(epoch).min(len);
+                let from = epoch.saturating_sub(offset);
+                let count = (len - pad).min(n - from);
+                sc.src_win[pad..pad + count].copy_from_slice(&x[from..from + count]);
+            } else {
+                for (i, sample) in sc.src_win.iter_mut().enumerate() {
+                    let delta = (i + skip) as isize - half as isize;
+                    let pos = epoch as f32 + (delta as f32 - t.fract() * widen) * step;
+                    let lo = pos as usize;
+                    if pos >= 0.0 && lo < n {
+                        let a = x[lo] as f32;
+                        let b = x[(lo + 1).min(n - 1)] as f32;
+                        *sample = (a + (pos - lo as f32) * (b - a)).round() as i16;
                     }
                 }
             }
+            simd::mix_add_f32_and_wsum(
+                &mut sc.acc[dst..dst + len],
+                &mut sc.wsum[dst..dst + len],
+                &sc.src_win,
+                &sc.hann[skip..skip + len],
+            );
             t += hop;
+        }
+        let fade = (sr as usize / 300).min((end - start) / 2);
+        for i in 0..fade {
+            let gain = i as f32 / fade as f32;
+            sc.vconf[start + i] *= gain;
+            sc.vconf[end - 1 - i] *= gain;
+        }
+        for i in start..first {
+            sc.vconf[i] *= (sc.wsum[i] * 4.0).min(1.0);
+        }
+        for i in last..end {
+            sc.vconf[i] *= (sc.wsum[i] * 4.0).min(1.0);
         }
     }
     // Measure the blend before quantizing. Preserve the local envelope of
@@ -1102,9 +1118,8 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
     for i in 0..n {
         let dry = x[i] as f32;
         let w = sc.wsum[i];
-        let v = if w > 0.01 {
-            let confidence = sc.vconf[i] * (w / 0.25).min(1.0);
-            dry + confidence * (sc.acc[i] / w - dry)
+        let v = if w > 0.0 {
+            dry + sc.vconf[i] * (sc.acc[i] / w.max(0.65) - dry)
         } else {
             dry
         };
@@ -1298,6 +1313,52 @@ mod tests {
         shift_pitch_into(&x, 22050, 1.2, &mut scratch, &mut out);
         assert_eq!(out.len(), x.len());
         assert_ne!(out, x);
+    }
+
+    #[test]
+    fn lowering_an_octave_does_not_restore_the_input_between_pulses() {
+        let mut sc = PsolaScratch::default();
+        let mut out = Vec::new();
+        for sr in [16000, 22050, 44100] {
+            let period = sr as usize / 210;
+            let x = sine(period * 80, sr as f32 / period as f32, sr as f32);
+            for (ratio, cycles) in [(0.5, 2.0), (0.625, 1.6), (0.8, 1.25)] {
+                shift_pitch_into(&x, sr, ratio, &mut sc, &mut out);
+                assert_eq!(out.len(), x.len());
+                let core = &out[period * 10..period * 70];
+                let similarity = |lag: usize| {
+                    let (mut aa, mut ab, mut bb) = (0.0, 0.0, 0.0);
+                    for (&a, &b) in core.iter().zip(&core[lag..]) {
+                        let (a, b) = (f64::from(a), f64::from(b));
+                        aa += a * a;
+                        ab += a * b;
+                        bb += b * b;
+                    }
+                    ab / (aa * bb).sqrt()
+                };
+                let lag = (period as f32 * cycles).round() as usize;
+                let target = similarity(lag);
+                let original = similarity(period);
+                assert!(
+                    target > 0.95 && target - original > 0.2,
+                    "{sr} Hz at {ratio}: target {target}, input {original}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deep_shift_preserves_gaps_and_does_not_reuse_previous_epochs() {
+        let mut sc = PsolaScratch::default();
+        let mut out = Vec::new();
+        let mut x = sine(6000, 243.0, 22050.0);
+        x.resize(11000, 0);
+        x.extend(sine(6000, 173.0, 22050.0));
+        shift_pitch_into(&x, 22050, 0.5, &mut sc, &mut out);
+        assert!(out[7000..10000].iter().all(|&s| s == 0));
+        assert!(out.iter().all(|&s| s.unsigned_abs() < 24000));
+        shift_pitch_into(&[0; 3200], 22050, 0.5, &mut sc, &mut out);
+        assert_eq!(out, [0; 3200]);
     }
 
     #[test]

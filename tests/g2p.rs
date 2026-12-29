@@ -46,6 +46,24 @@ fn raw_one(text: &str) -> String {
 }
 
 #[test]
+fn loanword_hardness_does_not_override_vowel_reduction() {
+    assert_eq!(raw_one("синтез"), "#CintIs#");
+    assert_eq!(raw_one("интернет"), "#$ntIrnEt#");
+    assert_eq!(raw_one("тембр"), "#tEmbr#");
+    assert_eq!(raw_one("панель задач"), "#p^nELz^daQ#");
+    assert_eq!(raw_one("высота голоса"), "#vIs^tagol@s@#");
+    assert_eq!(
+        raw_one("выбора синтезаторов"),
+        raw_one("вы́бора синтеза́торов")
+    );
+    assert!(raw_one("синтези́руйте").ends_with("T$#"));
+    assert_eq!(
+        raw_lines("Выбор синтезатора диалог"),
+        ["#vyb@rC$ntIzat@r@D$^lok#"]
+    );
+}
+
+#[test]
 fn raw_phones_known_words() {
     let cases = [
         ("Привет", "#pR$Vet#"),
