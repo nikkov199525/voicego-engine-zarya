@@ -956,18 +956,53 @@ fn control_peaks(samples: &mut [f32], sr: u32, ceiling: f32) {
     }
 }
 
-// Keep the level of connected speech. A single loud cycle should
-// not reduce the gain of the adjacent consonants or the whole vowel.
+pub(crate) fn active_level(buf: &[i16], sr: u32) -> f32 {
+    let frame = (sr as usize / 50).max(1);
+    let mut squares = 0.0;
+    let mut count = 0;
+    for window in buf.chunks(frame) {
+        let energy: f64 = window.iter().map(|&s| f64::from(s).powi(2)).sum();
+        if energy > (window.len() as f64) * 400.0 * 400.0 {
+            squares += energy;
+            count += window.len();
+        }
+    }
+    (squares / count.max(1) as f64).sqrt() as f32
+}
+
+// Work on the peak envelope, keeping each cycle proportional. Both
+// endpoints of the gain ramp see the entire block being rendered.
+// This bounds every sample without flattening the tops of vowels.
 pub(crate) fn speech_output(buf: &mut [i16], gain: f32, sr: u32) {
+    const LIMIT: f32 = 21000.0;
     let gain = gain.clamp(0.0, 8.0);
-    let mut samples: Vec<_> = buf.iter().map(|&s| f32::from(s) * gain).collect();
-    control_peaks(&mut samples, sr, OUTPUT_PEAK * 1.45);
-    let knee = 0.65 * OUTPUT_PEAK;
-    for (slot, value) in buf.iter_mut().zip(samples) {
-        let excess = (value.abs() - knee).max(0.0);
-        let t = excess / (OUTPUT_PEAK - knee);
-        let v = value.abs().min(knee) + excess / (1.0 + t * t).sqrt();
-        *slot = v.copysign(value).round() as i16;
+    let block = (sr as usize * 5 / 1000).max(1);
+    let peak =
+        |chunk: &[i16]| chunk.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0) as f32 * gain;
+    let compression = |value: f32| {
+        let knee = 0.8 * LIMIT;
+        if value <= knee {
+            return 1.0;
+        }
+        let excess = value - knee;
+        let t = excess / (LIMIT - knee);
+        (knee + excess / (1.0 + t * t).sqrt()) / value
+    };
+    let mut previous = peak(&buf[..buf.len().min(block)]);
+    let mut from = compression(previous);
+    let mut rest = buf;
+    while !rest.is_empty() {
+        let (chunk, tail) = rest.split_at_mut(rest.len().min(block));
+        let next = peak(&tail[..tail.len().min(block)]);
+        let to = compression(previous.max(next)).min(from + (1.0 - from) * 0.25);
+        for (i, s) in chunk.iter_mut().enumerate() {
+            let t = i as f32 / block as f32;
+            let smooth = t * t * (3.0 - 2.0 * t);
+            *s = (f32::from(*s) * gain * (from + (to - from) * smooth)).round() as i16;
+        }
+        rest = tail;
+        from = to;
+        previous = next;
     }
 }
 
@@ -1395,8 +1430,13 @@ breath_db = 0
     fn speech_output_has_a_symmetric_soft_knee_and_preserves_quiet_sounds() {
         let mut ramp = [0, 1, 200, 4000, 7799, 7800, 7801, 8500, 11000, 13000, 16000];
         let mut inverted = ramp.map(|s| -s);
-        speech_output(&mut ramp, 2.0, 22050);
-        speech_output(&mut inverted, 2.0, 22050);
+        // Measure the static transfer curve with independent steady tones.
+        // Samples from one cycle intentionally share the same peak gain.
+        for sample in ramp.iter_mut().chain(inverted.iter_mut()) {
+            let mut steady = [*sample; 256];
+            speech_output(&mut steady, 2.0, 22050);
+            *sample = steady[128];
+        }
         assert_eq!(&ramp[..7], &[0, 2, 400, 8000, 15598, 15600, 15602]);
         assert!(ramp.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(inverted, ramp.map(|s| -s));
@@ -1404,6 +1444,22 @@ breath_db = 0
         speech_output(&mut loud, 8.0, 22050);
         assert!(loud.iter().all(|s| f32::from(*s).abs() <= OUTPUT_PEAK));
         assert!(loud[0] < 0 && loud[1] > 0 && loud[2] == 0);
+    }
+
+    #[test]
+    fn speech_output_preserves_crest_ratio_and_recovers_after_a_loud_cycle() {
+        let mut buf = vec![1000; 3200];
+        buf[160..240].copy_from_slice(&[8000, -16000, 4000, 0].repeat(20));
+        speech_output(&mut buf, 2.0, 16000);
+        assert_eq!(buf[0], 2000);
+        assert!(buf.iter().all(|x| x.unsigned_abs() <= 21000));
+        for cycle in buf[160..240].chunks_exact(4) {
+            assert!((cycle[0] * 2 + cycle[1]).abs() <= 1);
+            assert!((cycle[2] * 2 - cycle[0]).abs() <= 1);
+            assert_eq!(cycle[3], 0);
+        }
+        assert!(buf[240] < buf[320] && buf[320] < 2000);
+        assert_eq!(buf.last(), Some(&2000));
     }
 
     #[test]

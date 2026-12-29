@@ -41,7 +41,7 @@ pub(crate) fn initial_release(
     ids.iter()
         .map(|&id| db.rec(id))
         .filter(|r| r.rec10[6] == after && r.dur.abs_diff(ticks) <= ticks / 4)
-        .min_by_key(|r| r.dur.abs_diff(ticks))
+        .min_by_key(|r| (r.rec10[4] != context(b'#'), r.dur.abs_diff(ticks)))
         .map(|r| r.cid)
 }
 
@@ -322,7 +322,27 @@ pub(crate) fn select(
                     return None;
                 }
                 let unit = db.rec(id);
-                let cost = target.cost(db, unit, left);
+                let mut cost = target.cost(db, unit, left);
+                // In a voiced fricative the vowel transition identifies
+                // the consonant. A duration match before a different vowel
+                // can leave a short, stop-like attack at a word boundary.
+                if current == b'v' && target.prosody.initial && matches!(phones[i + 2], b'I' | b'y')
+                {
+                    if unit.rec10[6] != target.context[2] {
+                        cost += if left { 0.35 } else { 1.1 };
+                    }
+                    if phones[i] == b'#' && unit.rec10[4] != target.context[1] {
+                        cost += 0.55;
+                    }
+                }
+                if matches!(current, b'I' | b'y') && phones[i] == b'v' {
+                    if left && unit.rec10[4] != target.context[1] {
+                        cost += 0.95;
+                    }
+                    if !left && unit.dur < 170 {
+                        cost += 0.40;
+                    }
+                }
                 candidates.push((unit, cost));
             }
             if candidates.is_empty() {
@@ -444,6 +464,32 @@ mod tests {
         assert!(initial_release(&db, b'Q', b'A', 1, &mut ids).is_none());
         // The pack has matching halves, but no complete utterance.
         assert!(recording(&db, b"#EL#", &[900.0, 900.0], None).is_none());
+    }
+
+    #[test]
+    fn initial_v_and_its_vowel_keep_the_voiced_transition() {
+        let Some(dir) = std::env::var_os("ZARYA_TEST_PACK") else {
+            return;
+        };
+        let db = UnitDb::load(&std::path::PathBuf::from(dir).join("unitdb.dat")).unwrap();
+        if db.join_tables().is_none() {
+            return;
+        }
+        let phones = b"#vIp^lNeN$k^mandI#";
+        let n = phones.len() - 2;
+        let mut plan = vec![
+            Prosody {
+                pitch: 210.0,
+                ..Default::default()
+            };
+            n
+        ];
+        plan[0].initial = true;
+        let mut durations = vec![740.0; n];
+        durations[0] = 920.0;
+        let path = select(&db, phones, &durations, &plan, None).unwrap();
+        assert_eq!(db.rec(path[0].cid_r).rec10[6], context(b'I'));
+        assert_eq!(db.rec(path[1].cid_l).rec10[4], context(b'v'));
     }
 
     #[test]

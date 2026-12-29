@@ -26,6 +26,43 @@ fn engine() -> Option<SynthEngine> {
 }
 
 #[test]
+fn sonya_limits_active_speech_independently_of_padding_and_pitch() {
+    let Some(eng) = engine() else { return };
+    if eng.voice_name() != "sonya" {
+        return;
+    }
+    for pitch in [0.5, 1.0] {
+        let params = SynthParams {
+            pitch,
+            ..Default::default()
+        };
+        for text in ["и", "E", "Словарь", "Выполнение", "Кнопка", "На ощупь"]
+        {
+            let pcm = eng.synthesize_vec(text, &params).unwrap();
+            let peak = pcm.iter().map(|x| x.unsigned_abs()).max().unwrap();
+            assert!(
+                (4000..=21000).contains(&peak),
+                "{text} at {pitch}: peak {peak}"
+            );
+            let mut sum = 0.0;
+            let mut count = 0;
+            for frame in pcm.chunks(441) {
+                let energy = frame.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                if energy > (frame.len() as f64) * 400.0_f64.powi(2) {
+                    sum += energy;
+                    count += frame.len();
+                }
+            }
+            let rms = (sum / count as f64).sqrt();
+            assert!(
+                (900.0..8000.0).contains(&rms),
+                "{text} at {pitch}: active RMS {rms}"
+            );
+        }
+    }
+}
+
+#[test]
 fn pack_metadata_and_smoke() {
     let Some(eng) = engine() else {
         return;
