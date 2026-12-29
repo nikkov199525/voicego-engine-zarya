@@ -1347,6 +1347,14 @@ impl Phrase {
                 right as char,
                 self.stress[pi],
             );
+            // An early accented vowel carries the opening of the contour.
+            if pi <= 1 && self.starts_word && self.stress[pi] && right != b'#' {
+                match cur {
+                    b'o' => tgt = tgt.max(950.0),
+                    b'y' => tgt = tgt.max(800.0),
+                    _ => {}
+                }
+            }
             // A reduced final vowel can stand for both vowels of
             // -ние or -ния. Leave time for the preceding nasal.
             if cur == b'N' && right == b'$' && self.ends.get(pi + 1) == Some(&true) {
