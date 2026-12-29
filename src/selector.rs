@@ -165,8 +165,21 @@ pub fn target_ticks_ctx(ch: char, prev: char, next: char, word_start: bool, word
 /// longer one between vowels. Spell-out uses its own articulation model.
 pub(crate) fn speech_ticks(target: f64, prev: char, ch: char, next: char, stressed: bool) -> f64 {
     match (prev, ch, next) {
+        ('#', 'z', 'd') => 1100.0,
+        ('z', 'd', 'r') => 880.0,
+        ('d', 'r', 'a') => 640.0,
+        ('v', 'J', 'j') => 880.0,
+        ('J', 'j', 'T') => 310.0,
+        ('j', 'T', '$') => 1170.0,
+        ('o', 'W', 'Y') => 1150.0,
+        ('W', 'Y', 'P') => 330.0,
+        ('#', 'o', 'W') => 1170.0,
+        ('^', 'o', 'W') => 1050.0,
+        ('#', 'g', 'r') => 1120.0,
         ('#', 'p' | 'P' | 't', _) => 320.0,
         ('#', 'k' | 'K', _) => 420.0,
+        ('#', 'v', 'I') => 920.0,
+        ('#', 'v', 'y') => 680.0,
         ('#', 'v' | 'V', _) => 760.0,
         ('#', 'd', _) => 870.0,
         ('#', 'j', _) => target.max(580.0),
