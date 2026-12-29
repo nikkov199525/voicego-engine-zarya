@@ -1416,6 +1416,7 @@ fn short_word_extension(phones: &[char], spans: &[PhoneSpan], sr: u32, long_onse
         let final_phone = i + 1 == phones.len();
         let target = match phone {
             's' | 'C' if i == 0 && long_onset => 200,
+            'S' if i == 0 && matches!(phones, ['S', 'a', 'k' | 't' | 'p']) => 180,
             'p' if final_phone && i > 0 && phones[i - 1] == 'J' => 120,
             't' if final_phone && i > 0 && phones[i - 1] == 'y' => 100,
             't' if final_phone && i > 0 && phones[i - 1] == 'I' => 150,
@@ -1458,12 +1459,14 @@ impl Phrase {
             match (vowels_after, nucleus, tail) {
                 (0, _, [.., 'R']) => return 157.0,
                 (0, 'i', ['s', 'k']) => return 237.0,
+                (0, 'a', ['k']) if kind == WordContour::Low => return 165.0,
                 (0, 'u', ['T']) if self.chars.len() == 3 => return 246.0,
                 (0, 'o', [.., 'r']) => return 254.0,
                 (0, 'e', [.., 'Q']) => return 238.0,
                 (0, _, _) if kind == WordContour::Low && self.chars.len() >= 4 => return 167.0,
                 (0, _, _) if kind != WordContour::FinalStress => return 216.0,
                 (0, 'a', []) => return 157.0,
+                (1, 'e', ['m', '@']) => return 250.0,
                 (1, _, ['Q', 't', _] | ['m', 'k', ..] | ['l', 'k', ..]) => return 272.0,
                 (1, _, ['x', '@', _] | ['$', 's', 'k']) | (1, 'a', ['t', '@']) => return 169.0,
                 _ => {}
@@ -1607,6 +1610,11 @@ impl Phrase {
             (b'#', b'R', b'e') => 530.0,
             (b'#', b'T', b'e') if self.chars.get(2) == Some(&'k') => 1000.0,
             (b'#', b'T', b'e') => 760.0,
+            (b'T', b'e', b'm') => 630.0,
+            (b'e', b'm', b'@') => 800.0,
+            (b'#', b'S', b'a') => 1800.0,
+            (b'#', b'V', b'i') if self.chars.get(2) == Some(&'t') => 460.0,
+            (b'V', b'i', b't') => 720.0,
             (b'#', b'V', b'i') => 540.0,
             (b'V', b'i', b'd') => 810.0,
             (b'Z', b'I', b't') => 510.0,
@@ -2203,6 +2211,27 @@ mod tests {
         );
         assert!(parse_phrases("Ссылка", &dict)[0].long_onset);
         assert!(!parse_phrases("Сын", &dict)[0].long_onset);
+    }
+
+    #[test]
+    fn short_labels_keep_the_fricative_and_the_stressed_vowel_distinct() {
+        let dict = g2p::builtin_dictionary();
+        let step = &parse_phrases("Шаг", &dict)[0];
+        let theme = &parse_phrases("Тема", &dict)[0];
+        assert!(step.nuclear_pitch(1, 0, true) < 180.0);
+        assert!(theme.nuclear_pitch(1, 1, true) > 240.0);
+        let span = |end| PhoneSpan {
+            start: 0,
+            end,
+            stressed: false,
+        };
+        for (onset, extra) in [(1200, 600), (1800, 0), (2000, 0)] {
+            let spans = [span(onset), span(950), span(1900)];
+            assert_eq!(
+                short_word_extension(&step.chars, &spans, 10000, false),
+                extra
+            );
+        }
     }
 
     #[test]
