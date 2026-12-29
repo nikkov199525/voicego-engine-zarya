@@ -1612,11 +1612,13 @@ impl Phrase {
             (b'#', b'T', b'e') => 760.0,
             (b'T', b'e', b'm') => 630.0,
             (b'e', b'm', b'@') => 800.0,
-            (b'#', b'S', b'a') => 1800.0,
+            // A second syllable already gives the onset room. Stretching
+            // it as for a monosyllable delays the following consonants.
+            (b'#', b'S', b'a') if self.short_word == Some(WordContour::Low) => 1800.0,
             (b'#', b'V', b'i') if self.chars.get(2) == Some(&'t') => 460.0,
             (b'V', b'i', b't') => 720.0,
-            (b'#', b'V', b'i') => 540.0,
-            (b'V', b'i', b'd') => 810.0,
+            (b'#', b'V', b'i') if self.chars.get(2..4) == Some(&['d', 'Z']) => 540.0,
+            (b'V', b'i', b'd') if self.chars.get(3) == Some(&'Z') => 810.0,
             (b'Z', b'I', b't') => 510.0,
             (b'I', b't', b'#') => 1540.0,
             (b'p', b'o', b'Q') => 880.0,
@@ -2218,6 +2220,11 @@ mod tests {
         let dict = g2p::builtin_dictionary();
         let step = &parse_phrases("Шаг", &dict)[0];
         let theme = &parse_phrases("Тема", &dict)[0];
+        let hat = &parse_phrases("Шапка", &dict)[0];
+        let visible = &parse_phrases("Видно", &dict)[0];
+        assert_eq!(hat.short_word_ticks(1100.0, b'#', b'S', b'a'), 1100.0);
+        assert_eq!(visible.short_word_ticks(700.0, b'V', b'i', b'd'), 700.0);
+        assert!(step.short_word_ticks(1100.0, b'#', b'S', b'a') > 1100.0);
         assert!(step.nuclear_pitch(1, 0, true) < 180.0);
         assert!(theme.nuclear_pitch(1, 1, true) > 240.0);
         let span = |end| PhoneSpan {
