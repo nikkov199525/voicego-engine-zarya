@@ -76,6 +76,9 @@ def build(args, work, staging):
         apk.write(PLATFORM / "catalog.json", "assets/catalog.json")
         for name in PACK_FILES:
             apk.write(pack / name, f"assets/voices/sonya/{name}", compress_type=zipfile.ZIP_STORED)
+        stress = pack / "extra_stress.tsv"
+        if stress.is_file():
+            apk.write(stress, "assets/voices/sonya/" + stress.name)
         apk.write(ROOT / "LICENSE-MIT", "assets/LICENSE-MIT.txt")
         for abi, target in ABIS.items():
             compiler = target.replace("armv7-", "armv7a-") + "23"

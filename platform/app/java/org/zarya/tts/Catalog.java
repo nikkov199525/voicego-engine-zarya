@@ -58,9 +58,20 @@ final class Catalog {
         File dir = new File(root, id);
         try {
             if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Storage unavailable");
-            for (String file : new String[] {"meta.tsv", "unitdb.dat"}) {
+            List<String> metadata = new ArrayList<>();
+            metadata.add("meta.tsv");
+            metadata.add("unitdb.dat");
+            String[] files = assets.list("voices/" + id);
+            String extra = "extra_stress.tsv";
+            if (files != null && java.util.Arrays.asList(files).contains(extra)) {
+                metadata.add(extra);
+            } else {
+                File stale = new File(dir, extra);
+                if (stale.exists() && !stale.delete()) throw new IOException("Cannot refresh stress hints");
+            }
+            for (String file : metadata) {
                 File dest = new File(dir, file);
-                if (dest.isFile()) continue;
+                if (dest.isFile() && !file.equals(extra)) continue;
                 File staging = File.createTempFile("metadata", ".part", dir);
                 try {
                     try (InputStream input = assets.open(path + file);
@@ -69,7 +80,8 @@ final class Catalog {
                         int n;
                         while ((n = input.read(buffer)) != -1) output.write(buffer, 0, n);
                     }
-                    if (!staging.renameTo(dest) && !dest.isFile()) throw new IOException("Metadata unavailable");
+                    if (!staging.renameTo(dest) && (file.equals(extra) || !dest.isFile()))
+                        throw new IOException("Metadata unavailable");
                 } finally {
                     staging.delete();
                 }
