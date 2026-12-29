@@ -102,7 +102,7 @@ keyboard	K i b H r d
 button	b a t I n
 menu	m E n j Y
 list	L i s t
-select	C $ l E k t
+select	s I l E k t
 selected	C $ l E k T $ d
 search	C O r Q
 save	s E j v
@@ -515,6 +515,17 @@ wait	v E j t
 finish	F i N $ S
 finished	F i N $ S t
 zip	w i p
+com	k o m
+doc	d o k
+lan	l E n
+wan	v o n
+rom	r o m
+sim	C i m
+num	n a m
+mac	m a k
+scroll	s k r o J l
+gif	d Z y f
+bios	b a j o s
 esc	E s k
 api	E j P i a j
 url	j U H r E l

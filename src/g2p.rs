@@ -3474,6 +3474,23 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 TokKind::Word(w) => Some(w.clone()),
                 _ => None,
             });
+            // Separate successive product and version fields. A version
+            // number itself stays together, including dotted components.
+            let pause = if matches!(kind, TokKind::Number { .. } | TokKind::Version(_))
+                && next_word.as_deref().is_some_and(|s| {
+                    matches!(
+                        s.to_lowercase().as_str(),
+                        "version" | "build" | "версия" | "сборка"
+                    )
+                })
+                && matches!(
+                    tokens.get(idx + 2).map(|t| &t.kind),
+                    Some(TokKind::Number { .. } | TokKind::Version(_))
+                ) {
+                pause.max(140)
+            } else {
+                pause
+            };
             let mut expanded: Vec<String> = Vec::new();
             let mut field_boundaries = Vec::new();
             match kind {
