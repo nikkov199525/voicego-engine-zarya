@@ -123,7 +123,7 @@ public final class SpeechService extends TextToSpeechService {
                 int status = Native.speak(handle, Native.utf8(request.getCharSequenceText().toString()),
                         request.getSpeechRate() / 100f, request.getPitch() / 100f,
                         request.getParams().getFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f),
-                        Native.utf8(catalog.preset()), (data, length) -> {
+                        (data, length) -> {
                             for (int offset = 0; offset < length; offset += limit) {
                                 if (stopped.get() || callback.audioAvailable(data, offset,
                                         Math.min(limit, length - offset)) != TextToSpeech.SUCCESS) return false;

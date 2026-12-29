@@ -18,5 +18,5 @@ final class Native {
     static native void cancel(long handle);
     static native void close(long handle);
     static native int speak(long handle, byte[] text, float rate, float pitch,
-                            float volume, byte[] preset, Sink sink);
+                            float volume, Sink sink);
 }

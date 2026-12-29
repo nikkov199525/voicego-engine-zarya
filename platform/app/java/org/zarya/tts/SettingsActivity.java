@@ -18,10 +18,6 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class SettingsActivity extends Activity {
-    private static final String[] PRESETS = {"neutral", "warm", "bright", "soft", "young", "deep",
-            "radio", "resonant", "whisper", "velvet", "warmbreath", "softlow"};
-    private static final String[] NAMES = {"Нейтральный", "Тёплый", "Яркий", "Мягкий", "Молодой",
-            "Глубокий", "Радио", "Резонансный", "Шёпот", "Бархатный", "Тёплый с придыханием", "Мягкий низкий"};
     private Catalog catalog;
     private LinearLayout layout;
     private TextView status;
@@ -109,8 +105,6 @@ public final class SettingsActivity extends Activity {
             List<String> names = new ArrayList<>();
             for (String id : voices) names.add(catalog.spec(id).optString("name"));
             selector("Голос", "voice", voices, names, catalog.selected());
-            selector("Тембр", "preset", java.util.Arrays.asList(PRESETS),
-                    java.util.Arrays.asList(NAMES), catalog.preset());
         }
         preview = button("Послушать голос", v -> play());
         preview.setEnabled(ready);

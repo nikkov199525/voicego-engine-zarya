@@ -51,20 +51,15 @@ JNIEXPORT void JNICALL Java_org_zarya_tts_Native_cancel(JNIEnv *env, jclass cls,
 
 JNIEXPORT jint JNICALL Java_org_zarya_tts_Native_speak(
         JNIEnv *env, jclass cls, jlong handle, jbyteArray text, jfloat rate, jfloat pitch,
-        jfloat volume, jbyteArray preset, jobject sink) {
+        jfloat volume, jobject sink) {
     jclass type = (*env)->GetObjectClass(env, sink);
     jmethodID feed = (*env)->GetMethodID(env, type, "feed", "([BI)Z");
     if (!feed) return -1;
     Audio audio = {env, sink, feed, NULL, 0};
     jbyte *input = (*env)->GetByteArrayElements(env, text, NULL);
     if (!input) return -1;
-    jbyte *style = (*env)->GetByteArrayElements(env, preset, NULL);
-    int status = -1;
-    if (style) {
-        status = tts_speak((Handle *)(intptr_t)handle, (const char *)input, rate, pitch, volume,
-                          (const char *)style, send_pcm, &audio);
-        (*env)->ReleaseByteArrayElements(env, preset, style, JNI_ABORT);
-    }
+    int status = tts_speak((Handle *)(intptr_t)handle, (const char *)input, rate, pitch, volume,
+                           "", send_pcm, &audio);
     (*env)->ReleaseByteArrayElements(env, text, input, JNI_ABORT);
     return status;
 }

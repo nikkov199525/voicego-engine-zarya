@@ -5,6 +5,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,15 @@ def main():
     args = parser.parse_args()
     if bool(args.keystore) != bool(args.password_file):
         parser.error("--keystore requires --password-file")
+    work = ROOT / "build" / "android"
+    work.mkdir(parents=True, exist_ok=True)
+    # Each intermediate APK includes the full voice. Keep signing keys
+    # and compiled libraries outside this short-lived staging directory.
+    with TemporaryDirectory(dir=work) as staging:
+        build(args, work, Path(staging))
+
+
+def build(args, work, staging):
     pack = args.pack.resolve()
     for name in PACK_FILES:
         if not (pack / name).is_file():
@@ -43,11 +53,9 @@ def main():
     toolchain = Path.home() / ".rustup/toolchains/stable-x86_64-pc-windows-msvc/bin"
     if not shutil.which("cargo") and (toolchain / "cargo.exe").is_file():
         env["PATH"] = str(toolchain) + os.pathsep + env["PATH"]
-    work = ROOT / "build" / "android"
-    work.mkdir(parents=True, exist_ok=True)
-    classes = work / "classes"
-    classes.mkdir(exist_ok=True)
-    resources, unsigned, aligned = (work / name for name in ("compiled.zip","unsigned.apk","aligned.apk"))
+    classes = staging / "classes"
+    classes.mkdir()
+    resources, unsigned, aligned = (staging / name for name in ("compiled.zip", "unsigned.apk", "aligned.apk"))
 
     def run(*cmd, extra_env=None):
         subprocess.run([str(x) for x in cmd], check=True, env=extra_env or env, cwd=ROOT)
@@ -58,18 +66,16 @@ def main():
         "--version-name", VERSION, "-o", unsigned, resources)
     run(java / "bin/javac.exe", "-encoding", "UTF-8", "--release", 11, "-classpath", api,
         "-d", classes, *APP.rglob("*.java"))
-    run(tools / "d8.bat", "--release", "--min-api", 23, "--lib", api, "--output", work,
+    run(tools / "d8.bat", "--release", "--min-api", 23, "--lib", api, "--output", staging,
         *classes.rglob("*.class"))
     target_dir = ROOT / "target" / "android"
     env["CARGO_TARGET_DIR"] = str(target_dir)
     manifest = PLATFORM / "native/zarya/Cargo.toml"
     with zipfile.ZipFile(unsigned, "a", zipfile.ZIP_DEFLATED, strict_timestamps=False) as apk:
-        apk.write(work / "classes.dex", "classes.dex")
+        apk.write(staging / "classes.dex", "classes.dex")
         apk.write(PLATFORM / "catalog.json", "assets/catalog.json")
-        for name in (*PACK_FILES, "presets.toml"):
-            path = pack / name
-            if path.is_file():
-                apk.write(path, f"assets/voices/sonya/{name}", compress_type=zipfile.ZIP_STORED)
+        for name in PACK_FILES:
+            apk.write(pack / name, f"assets/voices/sonya/{name}", compress_type=zipfile.ZIP_STORED)
         apk.write(ROOT / "LICENSE-MIT", "assets/LICENSE-MIT.txt")
         for abi, target in ABIS.items():
             compiler = target.replace("armv7-", "armv7a-") + "23"

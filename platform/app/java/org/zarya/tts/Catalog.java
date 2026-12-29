@@ -58,14 +58,7 @@ final class Catalog {
         File dir = new File(root, id);
         try {
             if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Storage unavailable");
-            List<String> metadata = new ArrayList<>();
-            metadata.add("meta.tsv");
-            metadata.add("unitdb.dat");
-            String[] entries = assets.list("voices/" + id);
-            if (entries != null && java.util.Arrays.asList(entries).contains("presets.toml")) {
-                metadata.add("presets.toml");
-            }
-            for (String file : metadata) {
+            for (String file : new String[] {"meta.tsv", "unitdb.dat"}) {
                 File dest = new File(dir, file);
                 if (dest.isFile()) continue;
                 File staging = File.createTempFile("metadata", ".part", dir);
@@ -96,10 +89,6 @@ final class Catalog {
         List<String> voices = installed();
         String id = settings.getString("voice", "");
         return voices.contains(id) ? id : voices.isEmpty() ? null : voices.get(0);
-    }
-
-    String preset() {
-        return settings.getString("preset", "neutral");
     }
 }
 
