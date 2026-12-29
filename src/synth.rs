@@ -1424,6 +1424,16 @@ impl Phrase {
         {
             tgt *= 0.84;
         }
+        // After a consonant the glide in a letter name is a transition,
+        // not a second sustained vowel. Select a long nucleus from the pack
+        // instead of stretching a short /u/ and its preceding glide together.
+        if matches!(self.character_contour, Some(CharacterContour::HighLetter)) {
+            match (left, cur, right) {
+                (b'k', b'j', b'U') => tgt = 200.0,
+                (b'j', b'U', b'#') => tgt = 2200.0,
+                _ => {}
+            }
+        }
         if self.character_contour.is_none() {
             tgt = selector::speech_ticks(
                 tgt,
@@ -1665,6 +1675,18 @@ fn phrase_seed(ph: &Phrase) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letter_glide_leaves_the_hold_to_the_vowel() {
+        let dict = g2p::builtin_dictionary();
+        for letter in ["Q", "q"] {
+            let phrase = &parse_phrases(letter, &dict)[0];
+            assert_eq!(phrase.chars, ['k', 'j', 'U']);
+            let glide = phrase.duration(1, b'k', b'j', b'U');
+            let nucleus = phrase.duration(2, b'j', b'U', b'#');
+            assert!(glide <= 300.0 && nucleus >= 1800.0);
+        }
+    }
 
     #[test]
     fn stop_letter_accent_tracks_the_vowel() {
@@ -1952,13 +1974,13 @@ fn character_profile(symbol: Option<char>) -> (Option<CharacterContour>, f32) {
             | 's' | 't' | 'w' | 'x' | '7' | '8' | '£' | '(' | '|',
         ) => 0.82,
         Some(
-            'н' | 'n' | 'q' | '3' | '4' | '6' | '9' | 'г' | 'д' | 'я' | 'ц' | 'l' | '1' | '2' | '!'
-            | '%' | '=' | '\\' | '/' | '<' | '>' | '?' | '#' | '-' | '*' | ')' | ']' | '{' | '}'
-            | '\'',
+            'н' | 'n' | '3' | '4' | '6' | '9' | 'г' | 'д' | 'я' | 'ц' | 'l' | '1' | '2' | '!' | '%'
+            | '=' | '\\' | '/' | '<' | '>' | '?' | '#' | '-' | '*' | ')' | ']' | '{' | '}' | '\'',
         ) => 0.94,
         Some('а' | 'о' | 'у' | 'э' | 'к' | 'л' | 'п' | 'e' | 'p') => 1.00,
         Some('и') => 1.02,
         Some('т' | '5') => 1.07,
+        Some('q') => 1.08,
         Some('ч') => 1.12,
         Some('&' | ',' | ':' | '[' | '_' | '`') => 0.88,
         Some('@') => 1.09,
