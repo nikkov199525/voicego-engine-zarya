@@ -908,6 +908,13 @@ const OUTPUT_PEAK: f32 = 24000.0;
 /// the waveform proportional through a loud cycle, including before the peak.
 pub(crate) fn write_pcm(samples: &mut [f32], dst: &mut [i16], sr: u32, ceiling: f32) {
     debug_assert_eq!(samples.len(), dst.len());
+    control_peaks(samples, sr, ceiling);
+    for (slot, &v) in dst.iter_mut().zip(samples.iter()) {
+        *slot = v.round() as i16;
+    }
+}
+
+fn control_peaks(samples: &mut [f32], sr: u32, ceiling: f32) {
     if samples.iter().any(|v| v.abs() > ceiling) {
         let sr = sr.max(1) as f32;
         // Decay the excess above the ceiling. Decaying the whole peak
@@ -947,8 +954,20 @@ pub(crate) fn write_pcm(samples: &mut [f32], dst: &mut [i16], sr: u32, ceiling: 
             *v *= ceiling / (ceiling + peak);
         }
     }
-    for (slot, &v) in dst.iter_mut().zip(samples.iter()) {
-        *slot = v.round() as i16;
+}
+
+// Keep the level of connected speech. A single loud cycle should
+// not reduce the gain of the adjacent consonants or the whole vowel.
+pub(crate) fn speech_output(buf: &mut [i16], gain: f32, sr: u32) {
+    let gain = gain.clamp(0.0, 8.0);
+    let mut samples: Vec<_> = buf.iter().map(|&s| f32::from(s) * gain).collect();
+    control_peaks(&mut samples, sr, OUTPUT_PEAK * 1.45);
+    let knee = 0.65 * OUTPUT_PEAK;
+    for (slot, value) in buf.iter_mut().zip(samples) {
+        let excess = (value.abs() - knee).max(0.0);
+        let t = excess / (OUTPUT_PEAK - knee);
+        let v = value.abs().min(knee) + excess / (1.0 + t * t).sqrt();
+        *slot = v.copysign(value).round() as i16;
     }
 }
 
@@ -1370,6 +1389,21 @@ breath_db = 0
         let mut off = buf.clone();
         mix_breath(&mut off, sr, 0.0, 1);
         assert_eq!(off, buf);
+    }
+
+    #[test]
+    fn speech_output_has_a_symmetric_soft_knee_and_preserves_quiet_sounds() {
+        let mut ramp = [0, 1, 200, 4000, 7799, 7800, 7801, 8500, 11000, 13000, 16000];
+        let mut inverted = ramp.map(|s| -s);
+        speech_output(&mut ramp, 2.0, 22050);
+        speech_output(&mut inverted, 2.0, 22050);
+        assert_eq!(&ramp[..7], &[0, 2, 400, 8000, 15598, 15600, 15602]);
+        assert!(ramp.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(inverted, ramp.map(|s| -s));
+        let mut loud = [i16::MIN, i16::MAX, 0];
+        speech_output(&mut loud, 8.0, 22050);
+        assert!(loud.iter().all(|s| f32::from(*s).abs() <= OUTPUT_PEAK));
+        assert!(loud[0] < 0 && loud[1] > 0 && loud[2] == 0);
     }
 
     #[test]

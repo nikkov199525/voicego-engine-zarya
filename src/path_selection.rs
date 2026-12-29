@@ -3,6 +3,7 @@
 use crate::g2p::RAW_PHONE_ALPHABET;
 use crate::selector::{is_voiced_raw, is_vowel_raw, HalfChoice};
 use crate::unitdb::{Edges, JoinTables, Rec, UnitDb};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const WIDTH: usize = 24;
@@ -24,6 +25,140 @@ fn context(phone: u8) -> u8 {
 
 fn consecutive(left: Rec, right: Rec) -> bool {
     left.flag == 0 && left.start + left.dur == right.start
+}
+
+/// A voiceless release may stand alone if it leads into the right sound
+/// and covers the planned onset without adding an unrelated closure.
+pub(crate) fn initial_release(
+    db: &UnitDb,
+    phone: u8,
+    next: u8,
+    ticks: u32,
+    ids: &mut Vec<u32>,
+) -> Option<u32> {
+    db.lookup_into(phone, b'#', next, false, ids);
+    let after = context(next);
+    ids.iter()
+        .map(|&id| db.rec(id))
+        .filter(|r| r.rec10[6] == after && r.dur.abs_diff(ticks) <= ticks / 4)
+        .min_by_key(|r| r.dur.abs_diff(ticks))
+        .map(|r| r.cid)
+}
+
+/// A complete utterance already present in the pack. Positions are in
+/// 0.1 ms ticks, with one exclusive end per phone.
+pub(crate) struct Recording {
+    pub start: u32,
+    pub ends: Vec<u32>,
+}
+
+/// Follow acoustic neighbours before pruning by duration or pitch. The
+/// halves of an isolated letter can rank poorly in the individual lists,
+/// even when a single unbroken recording covers the entire name.
+pub(crate) fn recording(
+    db: &UnitDb,
+    phones: &[u8],
+    durations: &[f64],
+    cancel: Option<&AtomicBool>,
+) -> Option<Recording> {
+    if phones.len() != durations.len() + 2
+        || durations.is_empty()
+        || phones.first() != Some(&b'#')
+        || phones.last() != Some(&b'#')
+    {
+        return None;
+    }
+    struct Run {
+        last: Rec,
+        span: Recording,
+        release_only: bool,
+        cost: f64,
+    }
+    let begin = |rec: Rec, release_only| Run {
+        last: rec,
+        span: Recording {
+            start: rec.start,
+            ends: Vec::new(),
+        },
+        release_only,
+        cost: 0.0,
+    };
+    let mut runs: Vec<Run> = Vec::new();
+    let mut ids = Vec::new();
+    let mut units = HashMap::new();
+    let stop = matches!(
+        phones[1],
+        b'p' | b'P' | b't' | b'T' | b'k' | b'K' | b'Q' | b'c'
+    );
+    for (pi, tri) in phones.windows(3).enumerate() {
+        let before = context(tri[0]);
+        let after = context(tri[2]);
+        for left in [true, false] {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+            db.lookup_into(tri[1], tri[0], tri[2], left, &mut ids);
+            units.clear();
+            for (index, &id) in ids.iter().enumerate() {
+                if index % 256 == 255 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                let rec = db.rec(id);
+                // Wildcard lookups may contain the same phone inside an
+                // unrelated word. Require the recorded neighbours too.
+                if rec.rec10[4] != before || rec.rec10[6] != after {
+                    continue;
+                }
+                if pi == 0 && left {
+                    runs.push(begin(rec, false));
+                } else {
+                    units.entry(rec.start).or_insert(rec);
+                }
+            }
+            if pi == 0 && left {
+                if runs.is_empty() && !stop {
+                    return None;
+                }
+                continue;
+            }
+            runs.retain_mut(|run| {
+                let Some(&next) = units.get(&(run.last.start + run.last.dur)) else {
+                    return false;
+                };
+                if !consecutive(run.last, next) {
+                    return false;
+                }
+                run.last = next;
+                true
+            });
+            // Some stops at a true boundary have no closure unit. In
+            // that case the release alone starts the recording.
+            if pi == 0 && stop {
+                for &id in &ids {
+                    let rec = db.rec(id);
+                    if rec.rec10[4] == before && rec.rec10[6] == after {
+                        runs.push(begin(rec, true));
+                    }
+                }
+            }
+            if runs.is_empty() {
+                return None;
+            }
+        }
+        for run in &mut runs {
+            let end = run.last.start + run.last.dur;
+            let start = run.span.ends.last().copied().unwrap_or(run.span.start);
+            run.cost += (f64::from(end - start) - durations[pi]).abs();
+            run.span.ends.push(end);
+        }
+    }
+    runs.into_iter()
+        .min_by(|a, b| {
+            a.release_only
+                .cmp(&b.release_only)
+                .then_with(|| a.cost.total_cmp(&b.cost))
+        })
+        .map(|r| r.span)
 }
 
 fn transition(tables: &JoinTables<'_>, left: &State, right: &State, both_voiced: bool) -> f32 {
@@ -280,6 +415,35 @@ mod tests {
         assert!(consecutive(rec, next));
         assert!(!consecutive(Rec { flag: 1, ..rec }, next));
         assert!(!consecutive(rec, Rec { start: 241, ..next }));
+    }
+
+    #[test]
+    fn whole_names_require_a_contiguous_match_with_both_boundaries() {
+        let Some(dir) = std::env::var_os("ZARYA_TEST_PACK") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let db = UnitDb::load(&dir.join("unitdb.dat")).unwrap();
+        let stopped = AtomicBool::new(true);
+        assert!(recording(&db, b"#Bi#", &[800.0, 1700.0], Some(&stopped)).is_none());
+        assert!(recording(&db, b"#Bi#", &[800.0], None).is_none());
+        assert!(recording(&db, b"pBi#", &[800.0, 1700.0], None).is_none());
+        assert!(recording(&db, b"#Bir", &[800.0, 1700.0], None).is_none());
+        if db.join_tables().is_none() || dir.file_name().and_then(|n| n.to_str()) != Some("sonya") {
+            return;
+        }
+        for name in ["#Bi#", "#pE#", "#Er#", "#noL#", "#PAT#"] {
+            let durations = vec![1200.0; name.len() - 2];
+            let span = recording(&db, name.as_bytes(), &durations, None).expect(name);
+            assert_eq!(span.ends.len(), durations.len());
+            assert!(span.start < span.ends[0]);
+            assert!(span.ends.windows(2).all(|a| a[0] < a[1]));
+        }
+        let mut ids = Vec::new();
+        assert!(initial_release(&db, b'Q', b'A', 740, &mut ids).is_some());
+        assert!(initial_release(&db, b'Q', b'A', 1, &mut ids).is_none());
+        // The pack has matching halves, but no complete utterance.
+        assert!(recording(&db, b"#EL#", &[900.0, 900.0], None).is_none());
     }
 
     #[test]

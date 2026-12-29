@@ -135,6 +135,12 @@ fn isolated_names_preserve_volume_and_tempo_controls() {
     let Some(eng) = engine() else { return };
     for symbol in [
         "а",
+        "п",
+        "р",
+        "л",
+        "ч",
+        "Q",
+        "5",
         "ы",
         "A",
         "B",
