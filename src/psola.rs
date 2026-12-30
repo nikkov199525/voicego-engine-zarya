@@ -862,6 +862,8 @@ pub fn fade_edges(buf: &mut [i16], sr: u32, fade_in: bool, fade_out: bool) {
         }
     }
 }
+const ENVELOPE_GAIN_LIMIT: f32 = 1.65;
+
 /// Apply a time-varying pitch multiplier `factor(time_sec)` using TD-PSOLA.
 /// Duration is preserved; returns the shaped buffer (reuses `sc` buffers).
 pub fn apply_pitch_contour<F: Fn(f64) -> f32>(
@@ -877,6 +879,7 @@ pub fn apply_pitch_contour<F: Fn(f64) -> f32>(
         |ts, _src, _base| factor(ts).clamp(0.5, 2.0),
         sc,
         false,
+        ENVELOPE_GAIN_LIMIT,
         &mut out,
     );
     out
@@ -894,7 +897,13 @@ pub(crate) fn shift_pitch_into(
         out.clear();
         out.extend_from_slice(x);
     } else {
-        contour_core(x, sr, |_, _, _| multiplier.clamp(0.5, 2.0), sc, true, out);
+        let multiplier = multiplier.clamp(0.5, 2.0);
+        // Near a full octave up, overlapping cycles can lose more than
+        // half their energy. Allow the local RMS follower to recover the
+        // lost level on voiced spans without boosting the whole phrase.
+        let lift = ((multiplier - 1.25) / 0.75).clamp(0.0, 1.0);
+        let max_gain = ENVELOPE_GAIN_LIMIT + (3.2 - ENVELOPE_GAIN_LIMIT) * lift;
+        contour_core(x, sr, |_, _, _| multiplier, sc, true, max_gain, out);
     }
 }
 
@@ -930,6 +939,7 @@ pub fn apply_pitch_contour_abs_into<F: Fn(f64, f32) -> f32>(
         },
         sc,
         true,
+        ENVELOPE_GAIN_LIMIT,
         out,
     );
 }
@@ -980,6 +990,7 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
     factor: F,
     sc: &mut PsolaScratch,
     always: bool,
+    max_gain: f32,
     out: &mut Vec<i16>,
 ) {
     let n = x.len();
@@ -1208,7 +1219,7 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
         };
         sc.proc.push(v);
     }
-    match_envelope(x, &mut sc.proc, &sc.vconf, sr, &mut sc.acc);
+    match_envelope(x, &mut sc.proc, &sc.vconf, sr, max_gain, &mut sc.acc);
     out.resize(n, 0);
     crate::style::write_pcm(&mut sc.proc, out, sr, 32767.0);
 }
@@ -1218,6 +1229,7 @@ fn match_envelope(
     output: &mut [f32],
     voiced: &[f32],
     sr: u32,
+    max_gain: f32,
     gains: &mut Vec<f32>,
 ) {
     let n = input.len();
@@ -1242,7 +1254,7 @@ fn match_envelope(
         }
         let ratio =
             ((dry_sq.max(0.0) + noise_floor) / (wet_sq.max(0.0) + noise_floor)).sqrt() as f32;
-        gains[i] = 1.0 + voiced[i] * (ratio.clamp(0.65, 1.65) - 1.0);
+        gains[i] = 1.0 + voiced[i] * (ratio.clamp(0.65, max_gain) - 1.0);
     }
     let step = 1.0 - (-1.0 / (0.008 * sr as f32)).exp();
     let mut smooth = gains[0];
@@ -1427,7 +1439,8 @@ mod tests {
             assert!((98..=102).contains(&cycles), "{sr} Hz: {cycles}");
             let rms = (core.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / core.len() as f64)
                 .sqrt();
-            assert!(rms > 4000.0, "{sr} Hz: {rms}");
+            let source_rms = 12000.0 / 2.0_f64.sqrt();
+            assert!((0.9..=1.1).contains(&(rms / source_rms)), "{sr} Hz: {rms}");
         }
     }
 
