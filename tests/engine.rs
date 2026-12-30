@@ -31,7 +31,7 @@ fn sonya_limits_active_speech_independently_of_padding_and_pitch() {
     if eng.voice_name() != "sonya" {
         return;
     }
-    for pitch in [0.5, 1.0] {
+    for pitch in [0.5, 1.0, 2.0] {
         let params = SynthParams {
             pitch,
             ..Default::default()
@@ -149,7 +149,7 @@ fn navigation_alphabet_and_symbols_have_audible_bounded_pcm() {
     let symbols = (' '..='~')
         .chain('А'..='я')
         .chain("ёЁ₽€£№§…—±÷×√≤≥≠∞°©®™‰απ✓•❤🙂\t\n\r\0".chars());
-    for (rate, pitch) in [(1.0, 1.0), (1.48, 0.5)] {
+    for (rate, pitch) in [(1.0, 1.0), (1.48, 0.5), (1.0, 2.0)] {
         let params = SynthParams {
             rate,
             pitch,

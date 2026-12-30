@@ -125,6 +125,16 @@ for streaming, cancellation and sentence-parallel synthesis; output peaks stay
 below full scale (absolute peak at most 24000 in S16). A phrase-local peak
 envelope reduces gain smoothly around loud peaks before rounding to PCM.
 
+For Sonya, the engine sets one gain for each isolated character or short
+label. It estimates the level from active speech and checks the available
+peak headroom before boosting quiet items. The volume slider still acts
+after peak control when reducing volume.
+
+The pitch slider spans one octave in each direction. For sounds with an
+absolute pitch contour, the engine also compensates for the recorded
+pitch of each selected fragment. At large pitch changes it shifts the
+low harmonics separately to keep the fundamental audible.
+
 ## Dictionaries
 
 The Russian voice reads digits, quantities and clock times in Russian even

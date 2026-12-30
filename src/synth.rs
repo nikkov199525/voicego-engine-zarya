@@ -1188,7 +1188,7 @@ impl SynthEngine {
             // user volume and any explicit output gain from the pack.
             let level = style::active_level(&sc.group_shape, sr).max(1.0);
             let trim = if ph.keep_padding() {
-                (4400.0 / level).powf(0.57).clamp(0.56, 1.35)
+                style::isolated_gain(&sc.group_shape, level)
             } else {
                 (4900.0 / level).powf(0.4).clamp(0.70, 1.1)
             };
