@@ -970,6 +970,22 @@ pub(crate) fn active_level(buf: &[i16], sr: u32) -> f32 {
     (squares / count.max(1) as f64).sqrt() as f32
 }
 
+// An isolated letter can consist almost entirely of a loud vowel. A
+// short command can contain only a few voiced cycles. Apply one gain
+// across the utterance so the release of a consonant stays proportional
+// to the vowel. Only use extra gain for quiet items with peak headroom.
+pub(crate) fn isolated_gain(buf: &[i16], level: f32) -> f32 {
+    let ratio = 4400.0 / level.max(1.0);
+    let target = ratio.powf(0.88).clamp(0.40, 1.90);
+    if target <= 1.0 {
+        return target;
+    }
+    let peak = buf.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+    let headroom = 20500.0 / f32::from(peak.max(1));
+    let nominal = ratio.powf(0.57).min(1.35);
+    target.min(headroom.max(nominal))
+}
+
 // Work on the peak envelope, keeping each cycle proportional. Both
 // endpoints of the gain ramp see the entire block being rendered.
 // This bounds every sample without flattening the tops of vowels.
@@ -1424,6 +1440,21 @@ breath_db = 0
         let mut off = buf.clone();
         mix_breath(&mut off, sr, 0.0, 1);
         assert_eq!(off, buf);
+    }
+
+    #[test]
+    fn isolated_gain_evens_out_vowels_without_pushing_transients_into_the_limiter() {
+        let soft = [2300; 441];
+        let loud = [9600; 441];
+        let quiet_gain = isolated_gain(&soft, active_level(&soft, 22050));
+        let loud_gain = isolated_gain(&loud, active_level(&loud, 22050));
+        assert!(quiet_gain > 1.6 && quiet_gain <= 1.9);
+        assert!((2300.0 * quiet_gain - 9600.0 * loud_gain).abs() < 850.0);
+        let mut attack = soft;
+        attack[0] = i16::MIN;
+        let gain = isolated_gain(&attack, active_level(&attack, 22050));
+        assert!(gain <= 1.35);
+        assert!(isolated_gain(&[], 0.0).is_finite());
     }
 
     #[test]
