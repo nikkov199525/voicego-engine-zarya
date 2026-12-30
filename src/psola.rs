@@ -871,7 +871,14 @@ pub fn apply_pitch_contour<F: Fn(f64) -> f32>(
     sc: &mut PsolaScratch,
 ) -> Vec<i16> {
     let mut out = Vec::new();
-    contour_core(x, sr, |ts, _src, _base| factor(ts), sc, false, &mut out);
+    contour_core(
+        x,
+        sr,
+        |ts, _src, _base| factor(ts).clamp(0.5, 2.0),
+        sc,
+        false,
+        &mut out,
+    );
     out
 }
 
@@ -887,7 +894,7 @@ pub(crate) fn shift_pitch_into(
         out.clear();
         out.extend_from_slice(x);
     } else {
-        contour_core(x, sr, |_, _, _| multiplier, sc, true, out);
+        contour_core(x, sr, |_, _, _| multiplier.clamp(0.5, 2.0), sc, true, out);
     }
 }
 
@@ -1096,7 +1103,11 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
             let (period, _conf) = track.at(t);
             let per = period.clamp(sr as f32 / 550.0, sr as f32 / 65.0);
             let src_f0 = sr as f32 / per;
-            let fac = factor(ts as f64, src_f0, base_f0).clamp(0.5, 2.0);
+            // The one-octave slider is relative to the neutral voice.
+            // A selected fragment can already be higher or lower than
+            // that voice. Leave room for both corrections when following
+            // an absolute target, especially across a change of unit.
+            let fac = factor(ts as f64, src_f0, base_f0).clamp(0.25, 4.0);
             let hop = (per / fac).max(16.0);
             while mark_index + 1 < sc.marks.len()
                 && (sc.marks[mark_index + 1] as f32 - t).abs()
@@ -1109,7 +1120,11 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
             let widen = mix * mix * (3.0 - 2.0 * mix);
             let center = t.floor() as usize;
             last = center;
-            if widen > 0.0 {
+            // When raising pitch toward an octave, adjacent source
+            // cycles overlap in opposite phase and cancel their fundamental.
+            // Restore it on the target grid, leaving the upper band in place.
+            let lift = (fac - 1.25).clamp(0.0, 0.70);
+            if widen > 0.0 || lift > 0.0 {
                 if sc.bass.is_empty() {
                     bass_track(x, &track, &mut sc.bass);
                 }
@@ -1121,18 +1136,25 @@ fn contour_core<F: Fn(f64, f32, f32) -> f32>(
                 let dst = center.saturating_sub(half);
                 let limit = (center + half + 1).min(n);
                 hann_weights(half * 2 + 1, &mut sc.hann);
+                let fraction = t.fract() * widen.max((lift * 10.0).min(1.0));
                 for i in dst..limit {
-                    let rel = i as f32 - center as f32 - t.fract() * widen;
+                    let rel = i as f32 - center as f32 - fraction;
                     let w = sc.hann[i + half - center];
                     let delta = rel * (1.0 - 0.045 * widen);
                     let pos = epoch as f32 + delta;
                     let s = interpolate(x, pos);
                     let bass = interpolate(&sc.bass, pos);
                     let shifted = interpolate(&sc.bass, epoch as f32 + rel * fac);
-                    let edge = ((1.0 - delta.abs() / per) * 2.0).clamp(0.0, 1.0);
-                    let taper = edge * edge * (3.0 - 2.0 * edge);
-                    sc.acc[i] +=
-                        w * (widen * shifted + (s - widen * bass) * (1.0 - widen * (1.0 - taper)));
+                    let sample = if lift > 0.0 {
+                        s + lift * (shifted - 0.8 * bass)
+                    } else {
+                        let edge = ((1.0 - delta.abs() / per) * 2.0).clamp(0.0, 1.0);
+                        let taper = edge * edge * (3.0 - 2.0 * edge);
+                        // Compensate for the low pass in the part of a long
+                        // cycle where the upper band has already tapered out.
+                        1.25 * widen * shifted + (s - widen * bass) * (1.0 - widen * (1.0 - taper))
+                    };
+                    sc.acc[i] += w * sample;
                     sc.wsum[i] += w;
                 }
                 t += hop;
@@ -1374,6 +1396,39 @@ mod tests {
         shift_pitch_into(&x, 22050, 1.2, &mut scratch, &mut out);
         assert_eq!(out.len(), x.len());
         assert_ne!(out, x);
+    }
+
+    #[test]
+    fn absolute_pitch_reaches_the_same_low_note_from_different_source_units() {
+        let mut sc = PsolaScratch::default();
+        for sr in [16000, 22050, 44100] {
+            for source in [160.0, 260.0] {
+                let x = sine(sr as usize / 2, source, sr as f32);
+                let out = apply_pitch_contour_abs(&x, sr, |_, _| 86.0, &mut sc);
+                assert_eq!(out.len(), x.len());
+                let core = &out[x.len() / 4..x.len() * 3 / 4];
+                let cycles = core.windows(2).filter(|p| p[0] <= 0 && p[1] > 0).count();
+                assert!(
+                    (20..=23).contains(&cycles),
+                    "{sr} Hz from {source}: {cycles}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raising_an_octave_does_not_cancel_the_fundamental() {
+        for sr in [16000, 22050, 44100] {
+            let x = sine(sr as usize / 2, 200.0, sr as f32);
+            let mut out = Vec::new();
+            shift_pitch_into(&x, sr, 2.0, &mut PsolaScratch::default(), &mut out);
+            let core = &out[x.len() / 4..x.len() * 3 / 4];
+            let cycles = core.windows(2).filter(|p| p[0] <= 0 && p[1] > 0).count();
+            assert!((98..=102).contains(&cycles), "{sr} Hz: {cycles}");
+            let rms = (core.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / core.len() as f64)
+                .sqrt();
+            assert!(rms > 4000.0, "{sr} Hz: {rms}");
+        }
     }
 
     #[test]
