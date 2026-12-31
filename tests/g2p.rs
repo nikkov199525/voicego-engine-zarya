@@ -59,6 +59,47 @@ fn raw_one(text: &str) -> String {
 }
 
 #[test]
+fn inflected_forms_keep_their_vowels_and_stress() {
+    for (word, marked) in [
+        ("показывает", "пока́зывает"),
+        ("действительно", "действи́тельно"),
+        ("свидания", "свида́ния"),
+        ("число", "число́"),
+        ("чисел", "чи́сел"),
+        ("детьми", "детьми́"),
+        ("регулировка", "регулиро́вка"),
+    ] {
+        assert_eq!(raw_one(word), raw_one(marked), "{word}");
+    }
+    for text in ["копию", "версию", "приложению", "по умолчанию"] {
+        assert!(raw_one(text).ends_with("$Y#"), "{text}");
+    }
+    assert!(raw_one("приложение").ends_with("N$#"));
+}
+
+#[test]
+fn consonant_clusters_and_function_words_follow_their_context() {
+    for (text, expected) in [
+        ("подсказки", "#p^ckasK$#"),
+        ("средства", "#sRectv@#"),
+        ("детский", "#DecK$j#"),
+        ("открыть чат", "#^tkryQAt#"),
+        ("открыть, чат", "#^tkryT#|#QAt#"),
+        ("двадцать четыре", "#dvac@Q$tyR$#"),
+        ("будет читать", "#buD$tQ$taT#"),
+        ("автомобиль", "#^ft@m^BiL#"),
+        ("вы уверены", "#vIJV$RenI#"),
+        ("вы", "#vy#"),
+        ("на столе", "#n@st^Le#"),
+        ("на стол", "#n^stol#"),
+    ] {
+        assert_eq!(raw_one(text), expected, "{text}");
+    }
+    assert!(raw_one("подсветка").starts_with("#p^ts"));
+    assert!(raw_one("отключение").starts_with("#^tk"));
+}
+
+#[test]
 fn loanword_hardness_does_not_override_vowel_reduction() {
     assert_eq!(raw_one("синтез"), "#CintIs#");
     assert_eq!(raw_one("интернет"), "#$ntIrnEt#");
@@ -185,7 +226,8 @@ fn navigation_words_match_explicit_stress() {
     }
     assert!(raw_one("изменён").starts_with("#$"));
     assert!(raw_one("на улице").starts_with("#n^"));
-    assert!(raw_one("по дороге").starts_with("#p^"));
+    assert!(raw_one("по дороге").starts_with("#p@"));
+    assert!(raw_one("по до́роге").starts_with("#p^"));
     assert_eq!(raw_one("на"), "#na#");
     assert_eq!(raw_one("checked"), "#Qekt#");
     assert_eq!(raw_one("try"), "#traj#");
