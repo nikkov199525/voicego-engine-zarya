@@ -77,6 +77,46 @@ fn loanword_hardness_does_not_override_vowel_reduction() {
 }
 
 #[test]
+fn fricatives_and_unmarked_yo_are_limited_to_their_lexical_forms() {
+    for word in [
+        "легкая",
+        "легкое",
+        "легкие",
+        "легкого",
+        "легкость",
+        "легкостью",
+    ] {
+        assert_eq!(
+            raw_one(word),
+            raw_one(&word.replacen('е', "ё", 1)),
+            "{word}"
+        );
+    }
+    for (word, expected) in [
+        ("легко", "#L$xko#"),
+        ("легковой", "#L$xk^voj#"),
+        ("мягкость", "#MAxk@CT#"),
+        ("мягче", "#MAxQ$#"),
+        ("скучно", "#skuSn@#"),
+        ("нарочно", "#n^roSn@#"),
+        ("ничто", "#N$Sto#"),
+        ("нечто", "#NeQt@#"),
+    ] {
+        assert_eq!(raw_one(word), expected, "{word}");
+    }
+    assert!(raw_one("конечный").contains("Qn"));
+    assert_ne!(raw_one("легка́я"), raw_one("лёгкая"));
+}
+
+#[test]
+fn english_accessibility_terms_have_explicit_readings() {
+    assert_eq!(raw_one("Braille"), "#brEjl#");
+    assert_eq!(raw_one("Expanded"), "#$kspEnD$t#");
+    assert_eq!(raw_one("Context"), "#kontEkst#");
+    assert_eq!(raw_one("Braille 3"), raw_one("Braille три"));
+}
+
+#[test]
 fn raw_phones_known_words() {
     let cases = [
         ("Привет", "#pR$Vet#"),
@@ -511,6 +551,16 @@ fn derived_forms_keep_stress_on_the_verbal_suffix() {
         ("запрограммировано", "запрограмми́ровано"),
         ("протестировали", "протести́ровали"),
         ("архивирование", "архиви́рование"),
+        ("переформировать", "переформирова́ть"),
+        ("сформированными", "сформиро́ванными"),
+        ("формированием", "формирова́нием"),
+        ("информирование", "информи́рование"),
+        ("натренирована", "натрениро́вана"),
+        ("тренировались", "тренирова́лись"),
+        ("отсортировать", "отсортирова́ть"),
+        ("сгруппировано", "сгруппиро́вано"),
+        ("замаскированной", "замаскиро́ванной"),
+        ("форматированию", "формати́рованию"),
     ] {
         assert_eq!(raw_one(word), raw_one(explicit), "{word}");
     }

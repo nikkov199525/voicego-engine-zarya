@@ -24,7 +24,7 @@ fn context(phone: u8) -> u8 {
 }
 
 fn consecutive(left: Rec, right: Rec) -> bool {
-    left.flag == 0 && left.start + left.dur == right.start
+    right.follows(left.unbroken_end())
 }
 
 /// A voiceless release may stand alone if it leads into the right sound
@@ -122,12 +122,14 @@ pub(crate) fn recording(
                 continue;
             }
             runs.retain_mut(|run| {
-                let Some(&next) = units.get(&(run.last.start + run.last.dur)) else {
+                let Some(next) = run
+                    .last
+                    .next_starts()
+                    .filter_map(|t| units.get(&t).copied())
+                    .find(|&r| consecutive(run.last, r))
+                else {
                     return false;
                 };
-                if !consecutive(run.last, next) {
-                    return false;
-                }
                 run.last = next;
                 true
             });
@@ -275,6 +277,46 @@ impl Target {
     }
 }
 
+// A target-only shortlist can discard the only right half recorded with
+// a surviving left half. Score these continuations before pruning the
+// combined path, with at most one extra candidate per previous state.
+fn shortlist(candidates: &mut Vec<(Rec, f32)>, previous: &[State]) {
+    if candidates.len() <= WIDTH {
+        return;
+    }
+    let by_target =
+        |a: &(Rec, f32), b: &(Rec, f32)| a.1.total_cmp(&b.1).then(a.0.cid.cmp(&b.0.cid));
+    candidates.select_nth_unstable_by(WIDTH, by_target);
+    if previous.is_empty() {
+        candidates.truncate(WIDTH);
+        return;
+    }
+    let mut ends = [0; WIDTH];
+    let mut count = 0;
+    for state in previous {
+        if let Some(end) = state.unit.unbroken_end() {
+            ends[count] = end;
+            count += 1;
+        }
+    }
+    let ends = &mut ends[..count];
+    ends.sort_unstable();
+    let mut extra = [None; WIDTH];
+    for &candidate in &candidates[WIDTH..] {
+        let rec = candidate.0;
+        let i = ends.partition_point(|&end| end < rec.start.saturating_sub(3));
+        if let Some(&end) = ends.get(i) {
+            if rec.follows(Some(end))
+                && extra[i].is_none_or(|old| by_target(&candidate, &old).is_lt())
+            {
+                extra[i] = Some(candidate);
+            }
+        }
+    }
+    candidates.truncate(WIDTH);
+    candidates.extend(extra.into_iter().flatten());
+}
+
 pub(crate) fn select(
     db: &UnitDb,
     phones: &[u8],
@@ -348,12 +390,10 @@ pub(crate) fn select(
             if candidates.is_empty() {
                 return None;
             }
-            if candidates.len() > WIDTH {
-                candidates.select_nth_unstable_by(WIDTH, |a, b| {
-                    a.1.total_cmp(&b.1).then(a.0.cid.cmp(&b.0.cid))
-                });
-                candidates.truncate(WIDTH);
-            }
+            shortlist(
+                &mut candidates,
+                rows.last().map(Vec::as_slice).unwrap_or_default(),
+            );
             let mut row = Vec::with_capacity(candidates.len());
             let both_voiced = target.voiced && (!left || is_voiced_raw(phones[i] as char));
             for &(unit, cost) in &candidates {
@@ -387,6 +427,12 @@ pub(crate) fn select(
                     state.cost += best;
                 }
                 row.push(state);
+            }
+            if row.len() > WIDTH {
+                row.select_nth_unstable_by(WIDTH, |a, b| {
+                    a.cost.total_cmp(&b.cost).then(a.unit.cid.cmp(&b.unit.cid))
+                });
+                row.truncate(WIDTH);
             }
             rows.push(row);
         }
@@ -434,7 +480,66 @@ mod tests {
         };
         assert!(consecutive(rec, next));
         assert!(!consecutive(Rec { flag: 1, ..rec }, next));
-        assert!(!consecutive(rec, Rec { start: 241, ..next }));
+        for start in 237..=243 {
+            assert!(consecutive(rec, Rec { start, ..next }));
+        }
+        for start in [236, 244] {
+            assert!(!consecutive(rec, Rec { start, ..next }));
+        }
+        assert!(!consecutive(
+            rec,
+            Rec {
+                start: 237,
+                dur: 3,
+                ..next
+            }
+        ));
+        assert!(!consecutive(rec, Rec { dur: 0, ..next }));
+    }
+
+    #[test]
+    fn shortlist_retains_the_original_half_until_join_scoring() {
+        let unit = Rec {
+            cid: 0,
+            start: 20,
+            dur: 230,
+            flag: 0,
+            rec10: [0; 10],
+        };
+        let mut previous = State {
+            unit,
+            cost: 0.0,
+            parent: 0,
+            edges: Edges::default(),
+        };
+        let run = |state: State| {
+            let mut candidates: Vec<_> = (1..=WIDTH as u32)
+                .map(|cid| {
+                    (
+                        Rec {
+                            cid,
+                            start: 1000 + cid * 230,
+                            ..unit
+                        },
+                        0.1,
+                    )
+                })
+                .collect();
+            candidates.push((
+                Rec {
+                    cid: 40,
+                    start: 250,
+                    ..unit
+                },
+                0.2,
+            ));
+            shortlist(&mut candidates, &[state]);
+            candidates
+        };
+        assert_eq!(run(previous).len(), WIDTH + 1);
+        assert!(run(previous).iter().any(|(r, _)| r.cid == 40));
+        previous.unit.flag = 1;
+        assert_eq!(run(previous).len(), WIDTH);
     }
 
     #[test]

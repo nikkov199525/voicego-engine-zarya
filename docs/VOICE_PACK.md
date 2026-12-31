@@ -113,7 +113,10 @@ Invalid or missing context tables fall back to direct comparisons.
 For connected speech with an extended index the engine scores both halves
 of each phone in a bounded search across a phrase. It uses duration, pitch,
 stress and neighbour features from `rec10` along with the spectral costs.
-Adjacent units from one uninterrupted recording are concatenated directly.
+Before dropping a candidate, the selector also checks for continuations
+of the previous recording. Adjacent units from one uninterrupted recording
+share one PCM boundary even if the labels differ by up to three 0.1 ms
+ticks. A recording boundary flag always prevents this direct join.
 At other joins the renderer estimates the period on both sides. For voiced
 audio it extends each edge by less than one cycle from the samples already
 read. It searches for matching phases, blends the two cycles with a

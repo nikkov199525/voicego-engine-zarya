@@ -315,16 +315,19 @@ pub(crate) fn half_candidates(
         let dl = r_l.dur as f64;
         // Prefer continuing a contiguous recorded span when its duration
         // and context are competitive with the other candidates.
-        let continuity = if sc.preferred_start == Some(r_l.start) {
+        let continuity = if r_l.follows(sc.preferred_start) {
             -0.12
         } else {
             0.0
         };
-        if let Some(js) = sc
-            .pair_map
-            .get(&(r_l.rec10, r_l.start.wrapping_add(r_l.dur)))
+        if let Some(js) = r_l
+            .next_starts()
+            .find_map(|start| sc.pair_map.get(&(r_l.rec10, start)))
         {
             for &j in js {
+                if !sc.rec_r[j].follows(r_l.unbroken_end()) {
+                    continue;
+                }
                 let sum = dl + sc.rec_r[j].dur as f64;
                 let dur_cost = (sum - target).abs() / max_target;
                 let rk = rank_w * (i as f64 / denom(nl) + j as f64 / denom(nr));

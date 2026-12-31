@@ -5,6 +5,7 @@
 /voices/
 /out/
 *.wav
+*.zlex
 __pycache__/
 *.pyc
 /release-assets/
