@@ -121,6 +121,8 @@ for file in (map(Path, sys.argv[1:]) if sys.argv[1:] else (ROOT / "dist").glob("
             assert render(["Конец строки"]) == render(["Конец строки́"])
             assert render(["Пустые строки"]) == render(["Пустые стро́ки"])
             assert render(["Сохранить", pause, "текст"]) == render(["Сохранить"]) + bytes(4410) + render(["текст"])
+            assert render(["Сохранить", "изменения?"]) == render(["Сохранить изменения?"])
+            assert render(["А почему", "же?"]) == render(["А почему же?"])
             title = "Выбор синтезатора"
             role = "диалог"
             phrase = render([title + " " + role])
