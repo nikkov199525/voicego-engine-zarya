@@ -62,7 +62,7 @@ final class Catalog {
             metadata.add("meta.tsv");
             metadata.add("unitdb.dat");
             String[] files = assets.list("voices/" + id);
-            List<String> dictionaries = java.util.Arrays.asList("extra_stress.tsv", "stress.zlex");
+            List<String> dictionaries = java.util.Arrays.asList("extra_stress.tsv", "stress.zlex", "yo.zlex");
             for (String extra : dictionaries) {
                 if (files != null && java.util.Arrays.asList(files).contains(extra)) {
                     metadata.add(extra);

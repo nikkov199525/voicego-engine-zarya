@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORM = ROOT / "platform"
 APP = PLATFORM / "app"
 PACK_FILES = ("meta.tsv", "unitdb.dat", "samples.pcm")
-VERSION = "1.2.12"
+VERSION = "1.2.13"
 ABIS = {
     "arm64-v8a": "aarch64-linux-android",
     "armeabi-v7a": "armv7-linux-androideabi",
@@ -62,7 +62,7 @@ def build(args, work, staging):
 
     run(tools / "aapt2.exe", "compile", "--dir", APP / "res", "-o", resources)
     run(tools / "aapt2.exe", "link", "-I", api, "--manifest", APP / "AndroidManifest.xml",
-        "--min-sdk-version", 23, "--target-sdk-version", 35, "--version-code", 15,
+        "--min-sdk-version", 23, "--target-sdk-version", 35, "--version-code", 16,
         "--version-name", VERSION, "-o", unsigned, resources)
     run(java / "bin/javac.exe", "-encoding", "UTF-8", "--release", 11, "-classpath", api,
         "-d", classes, *APP.rglob("*.java"))
@@ -76,7 +76,7 @@ def build(args, work, staging):
         apk.write(PLATFORM / "catalog.json", "assets/catalog.json")
         for name in PACK_FILES:
             apk.write(pack / name, f"assets/voices/sonya/{name}", compress_type=zipfile.ZIP_STORED)
-        for name in ("extra_stress.tsv", "stress.zlex"):
+        for name in ("extra_stress.tsv", "stress.zlex", "yo.zlex"):
             if (pack / name).is_file():
                 apk.write(pack / name, "assets/voices/sonya/" + name)
         apk.write(ROOT / "LICENSE-MIT", "assets/LICENSE-MIT.txt")
