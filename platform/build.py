@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORM = ROOT / "platform"
 PACK_FILES = ("meta.tsv", "unitdb.dat", "samples.pcm")
 WINDOWS = {"x64": "x86_64-pc-windows-msvc", "x86": "i686-pc-windows-msvc"}
-VERSION = "1.2.12"
+VERSION = "1.2.13"
 
 
 def main():
@@ -39,7 +39,7 @@ def main():
                 addon.write(path, path.relative_to(PLATFORM / "addon").as_posix())
         for name in PACK_FILES:
             addon.write(pack / name, "voices/sonya/" + name, compress_type=zipfile.ZIP_STORED)
-        for name in ("extra_stress.tsv", "stress.zlex"):
+        for name in ("extra_stress.tsv", "stress.zlex", "yo.zlex"):
             if (pack / name).is_file():
                 addon.write(pack / name, "voices/sonya/" + name)
         addon.write(ROOT / "LICENSE-MIT", "LICENSE-MIT.txt")

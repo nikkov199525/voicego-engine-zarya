@@ -112,6 +112,8 @@ for file in (map(Path, sys.argv[1:]) if sys.argv[1:] else (ROOT / "dist").glob("
                 assert max(map(abs, full)) <= 21000
             synth.volume = 100
 
+            assert render(["Отчет сохранен"]) == render(["Отчёт сохранён"])
+            assert render(["Shift+F10"]) == render(["Shift+F десять"])
             title = "Выбор синтезатора"
             role = "диалог"
             phrase = render([title + " " + role])
