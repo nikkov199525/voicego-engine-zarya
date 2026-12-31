@@ -27,6 +27,17 @@ fn consecutive(left: Rec, right: Rec) -> bool {
     right.follows(left.unbroken_end())
 }
 
+// A long dental stop is a single closure followed by a burst. Joining a
+// closure and an unrelated release can leave only frication in вводить
+// текст. Allow a split if the voice has no suitable complete stop.
+fn split_stop_cost(phone: u8, long: bool, closure: Rec, release: Rec) -> f32 {
+    if long && matches!(phone, b't' | b'T' | b'd' | b'D') && !consecutive(closure, release) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 /// A voiceless release may stand alone if it leads into the right sound
 /// and covers the planned onset without adding an unrelated closure.
 pub(crate) fn initial_release(
@@ -722,6 +733,13 @@ pub(crate) fn select(
                         if !left {
                             if target.vowel {
                                 score += target.vowel_cost(earlier, &state);
+                            } else {
+                                score += split_stop_cost(
+                                    current,
+                                    target.prosody.lengthened,
+                                    earlier.unit,
+                                    unit,
+                                );
                             }
                             let actual = (earlier.unit.dur + unit.dur) as f32;
                             let error = (actual / duration - 1.0).abs() * timing_weight.sqrt();
@@ -875,6 +893,33 @@ mod tests {
         }
         assert!(edge_pitch_cost(138, 0, true) > edge_pitch_cost(130, 150, true));
         assert_eq!(edge_pitch_cost(138, 0, false), 0.0);
+    }
+
+    #[test]
+    fn lengthened_stops_prefer_a_single_closure_and_release() {
+        let closure = Rec {
+            cid: 0,
+            start: 10,
+            dur: 230,
+            flag: 0,
+            rec10: [0; 10],
+        };
+        let release = Rec {
+            cid: 1,
+            start: 240,
+            ..closure
+        };
+        let other = Rec {
+            start: 560,
+            ..release
+        };
+        for phone in *b"tTdD" {
+            assert_eq!(split_stop_cost(phone, true, closure, release), 0.0);
+            let penalty = split_stop_cost(phone, true, closure, other);
+            assert!(penalty > 0.0 && penalty.is_finite());
+            assert_eq!(split_stop_cost(phone, false, closure, other), 0.0);
+        }
+        assert_eq!(split_stop_cost(b's', true, closure, other), 0.0);
     }
 
     #[test]
