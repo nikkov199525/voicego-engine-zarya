@@ -48,6 +48,8 @@ pub(crate) struct PhoneFeatures {
     pub english: bool,
     pub initialism: bool,
     pub proclitic: bool,
+    pub final_i: bool,
+    pub question_onset: bool,
     pub fixed: bool,
     pub lengthened: bool,
     pub stressed: bool,
@@ -2592,11 +2594,18 @@ fn hard_e_in_loanword(word: &str, consonant_index: usize) -> bool {
                 || (word.starts_with("темп") && !word.starts_with("темпер"))
                 || (word.starts_with("термин") && !word.starts_with("терминал"))
         }
+        2 | 5 if word.starts_with("интерфейсн") => false,
         2 => [
             "тире",
             "кафе",
             "интернет",
             "интерфейс",
+            "интервал",
+            "интерактив",
+            "интерпрет",
+            "интервью",
+            "интернационал",
+            "интерьер",
             "индекс",
             "менеджер",
             "модел",
@@ -2611,7 +2620,10 @@ fn hard_e_in_loanword(word: &str, consonant_index: usize) -> bool {
                 || word.starts_with("контейнер")
         }
         4 => word.starts_with("диспле"),
-        5 => word.starts_with("интернет") || word.starts_with("интерфейс"),
+        5 => {
+            word.starts_with("интернет") || (word.starts_with("интерфейс") && word != "интерфейса")
+        }
+        6 => word.starts_with("компьютер") && word != "компьютер",
         _ => false,
     }
 }
@@ -2787,12 +2799,41 @@ pub(crate) fn connect_words(
                     | 'R'
                     | 'j'
             );
+            let linked = soft && !feature.question_onset;
+            let preceding = features[write - 1];
+            let mut merge = false;
             match (prev, phone) {
-                // Initial и after a hard consonant, and у after a soft one.
+                // Initial и and э follow the preceding consonant's
+                // hardness even at the onset of a question rise.
                 (_, 'i') if hard => phone = 'y',
                 (_, '$') if hard => phone = 'I',
-                (_, 'u') if soft => phone = 'U',
-                (_, 'J') if soft => phone = 'Y',
+                (_, 'E') if soft => phone = 'e',
+                (_, 'I') if soft => phone = '$',
+                (_, 'u') if linked => phone = 'U',
+                (_, 'J') if linked => phone = 'Y',
+                (_, 'a') if linked => phone = 'A',
+                (_, 'o') if linked => phone = 'O',
+                // A weak final и can share the next word's vowel in
+                // папки игр. Other reduced endings (введите имя)
+                // contract only before another weak vowel in the group.
+                ('i', 'i' | '$') if preceding.final_i => {
+                    // Preserve the accent in найти и заменить.
+                    if phone == '$' {
+                        phone = 'i';
+                        feature.stressed = true;
+                    }
+                    merge = true;
+                }
+                ('$' | 'I', '$' | 'i')
+                    if !preceding.lengthened
+                        && (preceding.final_i
+                            || (prev == '$' && phone == '$' && !feature.question_onset)) =>
+                {
+                    if prev == 'I' {
+                        phone = if phone == 'i' { 'y' } else { 'I' };
+                    }
+                    merge = true;
+                }
                 ('c', 's') => phones[write - 1] = 't',
                 ('x', next) if is_voiced_raw(next) && !matches!(next, 'v' | 'V') => {
                     phones[write - 1] = 'h'
@@ -2800,13 +2841,16 @@ pub(crate) fn connect_words(
                 // One closure or frication for an identical pair. Keep
                 // the released consonant with the word that follows it.
                 (a, b) if a == b && (hard || soft) && a != 'j' => {
-                    write -= 1;
-                    if write > 0 {
-                        ends[write - 1] = true;
-                    }
-                    feature.lengthened = true;
+                    merge = true;
                 }
                 _ => {}
+            }
+            if merge {
+                write -= 1;
+                if write > 0 {
+                    ends[write - 1] = true;
+                }
+                feature.lengthened = true;
             }
         }
         phones[write] = phone;
@@ -2943,6 +2987,16 @@ fn word_to_phones_ctx(
                     | "ко"
                     | "с"
                     | "со"
+                    | "о"
+                    | "об"
+                    | "обо"
+                    | "над"
+                    | "перед"
+                    | "передо"
+                    | "пред"
+                    | "через"
+                    | "про"
+                    | "при"
                     | "от"
                     | "под"
                     | "мы"
@@ -3030,6 +3084,8 @@ fn word_to_phones_ctx(
         "сегодня" => Some("C$vodN$"),
         "пожалуйста" => Some("p^ZalJst@"),
         "россии" => Some("r^Ci"),
+        "обо" if weak => Some("^b@"),
+        "передо" if weak => Some("P$R$d@"),
         "и" if marked_stress.is_none() => {
             if prev
                 .and_then(|s| s.chars().last())
@@ -3225,6 +3281,13 @@ fn word_to_phones_ctx(
                         'o'
                     }
                 }
+                // The two pretonic vowels stay separate in these
+                // inflections, unlike the usual contracted сообщение.
+                'о' if i == 2
+                    && matches!(lw.as_str(), "сообщении" | "сообщениях" | "сообщениями") =>
+                {
+                    '^'
+                }
                 'о' if prev_char == Some('о') && out.last() == Some(&'@') => {
                     // Weak оо shares one nucleus in сообщение, зоопарк etc.
                     out.pop();
@@ -3338,7 +3401,20 @@ fn word_to_phones_ctx(
             i += 4;
             continue;
         }
-        if i + 1 < n && chars[i + 1] == c && c != 'ь' && c != 'ъ' && !matches!(c, 'в' | 'т') {
+        // Adjacent dental stops share one closure, also across the
+        // silent sign of an imperative (подтвердить, отдел, ответьте).
+        // The released stop determines voicing and palatalization.
+        if matches!(c, 'д' | 'т') {
+            let release = i + 1 + usize::from(chars.get(i + 1) == Some(&'ь'));
+            if let Some(next @ ('д' | 'т')) = chars.get(release).copied() {
+                lengthened.push(out.len());
+                out.push(consonant_raw(next, soft[release]).unwrap());
+                prev_phoneme_soft = soft[release];
+                i = release + 1;
+                continue;
+            }
+        }
+        if i + 1 < n && chars[i + 1] == c && !matches!(c, 'ь' | 'ъ' | 'в') {
             let soft_i = soft[i] || soft[i + 1];
             if let Some(raw) = consonant_raw(c, soft_i) {
                 lengthened.push(out.len());
@@ -3856,7 +3932,17 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 }
             }
             if end > start {
+                // "Нажмите и удерживайте" coordinates two actions. A
+                // terminal "нажмите и" can still name the key itself.
+                let function_word = end == start + 1
+                    && tokens[start].pause_after == 0
+                    && matches!(&tokens[start].kind, TokKind::Word(w) if matches!(w.as_str(), "и" | "в" | "с" | "к"))
+                    && matches!(tokens.get(end).map(|t| &t.kind), Some(TokKind::Word(w))
+                        if w.chars().count() > 1 && !matches!(w.as_str(), "чтобы" | "для" | "дважды" | "ещё" | "еще" | "затем"))
+                    && start > 0
+                    && matches!(&tokens[start-1].kind, TokKind::Word(w) if matches!(w.as_str(), "нажми" | "нажмите"));
                 let named = start > 0
+                    && !function_word
                     && matches!(&tokens[start-1].kind, TokKind::Word(w) if is_letter_label(w));
                 let enumerated = end - start >= 2
                     && tokens[start..end]
@@ -3930,12 +4016,8 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                             }));
                             features.push(PhoneFeatures {
                                 spelled: Some(c),
-                                fixed: false,
-                                proclitic: false,
-                                lengthened: false,
                                 stressed: crate::selector::is_stressed_vowel_raw(sym),
-                                english: false,
-                                initialism: false,
+                                ..PhoneFeatures::default()
                             });
                         }
                     } else if c == 'ы' {
@@ -4074,10 +4156,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                                 english: true,
                                 stressed: crate::selector::is_stressed_vowel_raw(sym),
                                 spelled: Some(letter.to_ascii_lowercase()),
-                                fixed: false,
-                                proclitic: false,
-                                lengthened: false,
-                                initialism: false,
+                                ..PhoneFeatures::default()
                             });
                         }
                     }
@@ -4149,7 +4228,21 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 let proclitic = next.is_some()
                     && matches!(
                         word_key.as_str(),
-                        "на" | "во" | "за" | "по" | "ко" | "со" | "до" | "под" | "из" | "без"
+                        "на" | "во"
+                            | "за"
+                            | "по"
+                            | "ко"
+                            | "со"
+                            | "до"
+                            | "под"
+                            | "из"
+                            | "без"
+                            | "об"
+                            | "над"
+                            | "про"
+                            | "пред"
+                            | "перед"
+                            | "через"
                     )
                     && !fixed;
                 let n = ph.len();
@@ -4162,7 +4255,11 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     features.push(PhoneFeatures {
                         english: latin,
                         fixed,
-                        proclitic,
+                        // In об ошибке the initial vowel stays open, but
+                        // the final б remains voiced before the next vowel.
+                        proclitic: proclitic && pi > 0,
+                        final_i: last && word_key.ends_with('и'),
+                        question_onset: false,
                         lengthened: lengthened.binary_search(&pi).is_ok(),
                         initialism,
                         stressed,
@@ -4173,6 +4270,21 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
             if pause > 0 {
                 items.push(TargetItem::PauseMs(pause));
                 features.push(PhoneFeatures::default());
+            }
+        }
+        // The last word carries the question rise. Its onset starts
+        // a new prosodic group even if there is no audible pause.
+        if question {
+            if let Some(last) = items
+                .iter()
+                .rposition(|t| matches!(t, TargetItem::Phone(_)))
+            {
+                if let Some(boundary) = items[..last].iter().rposition(|t| match t {
+                    TargetItem::Phone(p) => p.words_after,
+                    TargetItem::PauseMs(_) => true,
+                }) {
+                    features[boundary + 1].question_onset = true;
+                }
             }
         }
         // An unstressed preposition and its host share the same stress
@@ -4192,6 +4304,9 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                         .is_some_and(crate::selector::is_vowel_raw)
                     {
                         next_vowel = Some(f.stressed);
+                    }
+                    if f.question_onset {
+                        next_vowel = None;
                     }
                 }
                 _ => next_vowel = None,
