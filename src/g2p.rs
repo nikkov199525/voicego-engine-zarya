@@ -47,6 +47,7 @@ pub(crate) struct PlannedSegment {
 pub(crate) struct PhoneFeatures {
     pub english: bool,
     pub initialism: bool,
+    pub lengthened: bool,
     pub stressed: bool,
     pub spelled: Option<char>,
 }
@@ -96,6 +97,10 @@ pub struct Dictionary {
     // suffix model or the priority of explicit and contextual readings.
     pack_stress: std::sync::Arc<HashMap<String, u8>>,
     form_index: Option<std::sync::Arc<crate::stress_index::Index>>,
+    yo_index: Option<std::sync::Arc<crate::stress_index::Index>>,
+    // The value identifies the omitted ё by its vowel ordinal. User
+    // dictionary entries and manually accented tokens keep their spelling.
+    builtin_yo: HashMap<String, usize>,
     homographs: HashMap<String, Vec<HomographRule>>,
     abbreviations: HashMap<String, String>,
     numbers: HashMap<String, Vec<String>>,
@@ -182,6 +187,7 @@ impl Dictionary {
         if word.is_empty() {
             return;
         }
+        self.builtin_yo.remove(&word);
         self.words.entry(word).or_default().stress = Some(stress);
     }
 
@@ -560,6 +566,11 @@ impl Dictionary {
         } else {
             None
         };
+        let yo = if self.yo_index.is_none() {
+            crate::stress_index::Index::load_file(&pack.join("yo.zlex"))?
+        } else {
+            None
+        };
         let path = pack.join("extra_stress.tsv");
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -623,7 +634,35 @@ impl Dictionary {
             self.form_index = Some(std::sync::Arc::new(index));
             added += self.indexed_forms();
         }
+        if let Some(index) = yo {
+            self.yo_index = Some(std::sync::Arc::new(index));
+        }
         Ok(added)
+    }
+
+    fn restore_yo(&self, word: &mut String) {
+        if !word.contains('е')
+            || word.contains('ё')
+            || self.homographs.contains_key(word)
+            || self.abbreviations.contains_key(word)
+        {
+            return;
+        }
+        let ordinal = self.builtin_yo.get(word).copied().or_else(|| {
+            if self.words.contains_key(word) || self.pack_stress.contains_key(word) {
+                return None;
+            }
+            self.yo_index.as_ref()?.get(word)
+        });
+        if let Some(ordinal) = ordinal {
+            if let Some((at, 'е')) = word
+                .char_indices()
+                .filter(|&(_, c)| is_vowel_char(c))
+                .nth(ordinal)
+            {
+                word.replace_range(at..at + 'е'.len_utf8(), "ё");
+            }
+        }
     }
 
     /// Load a dictionary file or a directory of overlay files (`ru_stress.tsv`,
@@ -1225,6 +1264,83 @@ pub fn builtin_dictionary() -> Dictionary {
         "builtin:ru_stress_overlay.tsv",
     )
     .expect("builtin stress overlay");
+    // Frequent unambiguous forms are available even without a voice pack.
+    // Avoid folding unrelated pairs such as все / всё or узнает / узнаёт.
+    for marked in [
+        "ещё",
+        "её",
+        "пойдёт",
+        "пойдём",
+        "пойдёте",
+        "идёт",
+        "идём",
+        "идёте",
+        "нажмёт",
+        "нажмёте",
+        "начнётся",
+        "начнём",
+        "начнёте",
+        "ведёт",
+        "ведётся",
+        "придёт",
+        "пройдёт",
+        "пройдём",
+        "шёпот",
+        "жёлтый",
+        "чёрный",
+        "зелёный",
+        "ребёнок",
+        "учёт",
+        "учёта",
+        "учётная",
+        "учётной",
+        "учётную",
+        "учётные",
+        "учётных",
+        "отчёт",
+        "отчёта",
+        "отчёту",
+        "отчётом",
+        "отчёте",
+        "отчёты",
+        "отчётов",
+        "расчёт",
+        "расчёта",
+        "счёт",
+        "счёта",
+        "счётчик",
+        "счётчика",
+        "подсчёт",
+        "подъём",
+        "подъёма",
+        "съёмка",
+        "объём",
+        "объёма",
+        "объёмом",
+        "приём",
+        "приёма",
+        "приёмник",
+        "включён",
+        "подключён",
+        "отключён",
+        "сохранён",
+        "удалён",
+        "завершён",
+        "подтверждён",
+        "разрешён",
+        "защищён",
+        "определён",
+        "введён",
+        "переведён",
+    ] {
+        let plain = marked.replace('ё', "е");
+        let ordinal = marked
+            .chars()
+            .take_while(|&c| c != 'ё')
+            .filter(|&c| is_vowel_char(c))
+            .count();
+        d.builtin_yo.insert(plain, ordinal);
+    }
     d.rebuild_stress_model();
     d
 }
@@ -2675,6 +2791,7 @@ fn word_to_phones_ctx(
     previous_word: Option<&str>,
     prev: Option<&str>,
     next: Option<&str>,
+    lengthened: &mut Vec<usize>,
 ) -> Vec<(String, bool)> {
     fn raw_sequence(s: &str) -> Vec<(String, bool)> {
         s.chars()
@@ -2783,7 +2900,14 @@ fn word_to_phones_ctx(
     if latin {
         if let Some(phones) = crate::english::inflected(&lw, |base| {
             dict.words.get(base)?.phones.as_ref()?;
-            Some(word_to_phones_ctx(base, dict, None, None, None))
+            Some(word_to_phones_ctx(
+                base,
+                dict,
+                None,
+                None,
+                None,
+                &mut Vec::new(),
+            ))
         }) {
             return phones;
         }
@@ -2827,6 +2951,9 @@ fn word_to_phones_ctx(
     let homograph =
         marked_stress.or_else(|| resolve_homograph_stress(&lw, previous_word, prev, next, dict));
     let mut w = lw.clone();
+    if homograph.is_none() {
+        dict.restore_yo(&mut w);
+    }
     // In the full adjective and the noun the first syllable has ё.
     // Keep легко́, легка́, легки́ and compounds such as легково́й separate.
     if homograph.is_none()
@@ -2886,7 +3013,6 @@ fn word_to_phones_ctx(
         cs[n - 2] = 'в';
         w = cs.into_iter().collect();
     }
-    w = w.replace("шепот", "шёпот").replace("желтый", "жёлтый");
     if marked_stress.is_none() && w.starts_with("щелк") && stress == 0 {
         w = w.replacen("щелк", "щёлк", 1);
     }
@@ -3044,6 +3170,7 @@ fn word_to_phones_ctx(
                 && matches!(raw, '$' | 'Y')
             {
                 out.pop();
+                lengthened.push(out.len());
             }
             if raw != '\0' {
                 if stressed {
@@ -3093,6 +3220,7 @@ fn word_to_phones_ctx(
         if i + 1 < n && chars[i + 1] == c && c != 'ь' && c != 'ъ' && !matches!(c, 'в' | 'т') {
             let soft_i = soft[i] || soft[i + 1];
             if let Some(raw) = consonant_raw(c, soft_i) {
+                lengthened.push(out.len());
                 out.push(raw);
                 prev_phoneme_soft = soft_i && !is_hard_consonant_letter(c);
             }
@@ -3681,6 +3809,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                             }));
                             features.push(PhoneFeatures {
                                 spelled: Some(c),
+                                lengthened: false,
                                 stressed: crate::selector::is_stressed_vowel_raw(sym),
                                 english: false,
                                 initialism: false,
@@ -3805,7 +3934,13 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                             items.push(TargetItem::PauseMs(260));
                             features.push(PhoneFeatures::default());
                         }
-                        let name = crate::english::letter_name(letter);
+                        // The vowel in a spelled R is reduced between two
+                        // other letters. A free-standing R keeps its own name.
+                        let name = match letter.to_ascii_lowercase() {
+                            'r' if letter_index > 0 && letter_index + 1 < w.len() => "Hr",
+                            'r' => "or",
+                            _ => crate::english::letter_name(letter),
+                        };
                         let count = name.chars().count();
                         for (i, sym) in name.chars().enumerate() {
                             items.push(TargetItem::Phone(TargetPhone {
@@ -3816,6 +3951,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                                 english: true,
                                 stressed: crate::selector::is_stressed_vowel_raw(sym),
                                 spelled: Some(letter.to_ascii_lowercase()),
+                                lengthened: false,
                                 initialism: false,
                             });
                         }
@@ -3851,7 +3987,8 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 } else {
                     None
                 };
-                let ph = word_to_phones_ctx(&w, dict, previous_word, prev, next);
+                let mut lengthened = Vec::new();
+                let ph = word_to_phones_ctx(&w, dict, previous_word, prev, next, &mut lengthened);
                 let latin = w.bytes().any(|b| b.is_ascii_alphabetic());
                 let initialism = matches!(english_key.as_str(), "nvda" | "cpu" | "gpu" | "usb");
                 let spelled = if latin
@@ -3874,6 +4011,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     }));
                     features.push(PhoneFeatures {
                         english: latin,
+                        lengthened: lengthened.binary_search(&pi).is_ok(),
                         initialism,
                         stressed,
                         spelled,

@@ -13,8 +13,8 @@ by key; new words are appended. Built-in files live in `dicts/`:
 | `ru_abbreviations.tsv` | abbreviation expansions | 69 |
 | `ru_numbers.tsv` | Russian number forms | 129 |
 | `ru_pronunciation.tsv` | whole-word raw-phone exceptions | 62 |
-| `en_pronunciation.tsv` | English raw-phone pronunciation exceptions | 760 |
-| `en_stress.tsv` | primary accents in English phone sequences | 229 |
+| `en_pronunciation.tsv` | English raw-phone pronunciation exceptions | 893 |
+| `en_stress.tsv` | primary accents in English phone sequences | 255 |
 
 ## Optional stress hints in a voice pack
 
@@ -40,11 +40,21 @@ Run the following command with a new output file.
 cargo run --release --example pack_stress -- sorted.tsv stress.zlex
 ```
 
-Copy the result into the voice directory. Keep source lists and compiled
-indexes with your external pack. The index is shared across dictionary
-clones. Existing dictionary readings, explicit stress and `extra_stress.tsv`
-all take precedence. Without either optional file, synthesis falls back to
-the regular dictionaries and rules. Both files are checked before merging.
+An independent optional `yo.zlex` uses the same format. Its value is the
+1-based **vowel** ordinal of the е to restore as ё. For example, the entry
+for `елочка` uses 1 and the entry for `приемник` uses 2. Omit ambiguous
+pairs such as все and всё. The reader only changes an е at that position.
+
+```sh
+cargo run --release --example pack_stress -- sorted-yo.tsv yo.zlex
+```
+
+Copy the results into the voice directory. Keep source lists and compiled
+indexes with your external pack. Dictionary clones share the indexes.
+Explicit accents, user entries and contextual readings take precedence.
+The pack's text hints override the compact stress index. The engine
+validates all supplied files before merging. Missing files leave the
+built-in dictionaries and rules available.
 
 The binary format starts with `ZARYAS01` and a little-endian u32 count of
 the remaining 32-bit words. Each node starts with a word containing its
