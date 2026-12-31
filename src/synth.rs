@@ -2236,6 +2236,78 @@ mod tests {
     }
 
     #[test]
+    fn question_rise_only_separates_the_last_onset() {
+        let dict = g2p::builtin_dictionary();
+        for (text, expected) in [
+            ("подключить устройство", "p@tkLYQiTYstrojstv@"),
+            ("подключить устройство?", "p@tkLYQiTJstrojstv@"),
+            ("подключить устройство к сети?", "p@tkLYQiTYstrojstv@kCeT$"),
+            ("пять окон", "PATOk@n"),
+            ("пять окон?", "PATok@n"),
+            ("открыть адрес сегодня?", "^tkryTAdR$sC$vodN$"),
+            ("открыть адрес?", "^tkryTadR$s"),
+            ("открыть это?", "^tkryTet@"),
+            ("видеть экран", "ViD$T$kran"),
+            ("под окном?", "p^d^knom"),
+            ("под окном дома?", "p@d^knomdom@"),
+            ("введите изменения", "V$DiT$zM$NeN$"),
+            ("введите изменения?", "V$DiT$$zM$NeN$"),
+        ] {
+            let ph = &parse_phrases(text, &dict)[0];
+            assert_eq!(ph.chars.iter().collect::<String>(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn joined_vowels_keep_key_names_and_accented_onsets_distinct() {
+        let dict = g2p::builtin_dictionary();
+        for (text, expected) in [
+            ("папки и файлы", "papK$fajlI"),
+            ("папки игр", "papKigr"),
+            ("имя и фамилия", "iM$f^MiL$"),
+            ("сеть и интернет", "CeT$ntIrnEt"),
+            ("введите имя", "V$DiT$iM$"),
+            ("нажмите и удерживайте", "n^ZMiT$JDerZIv@jT$"),
+            ("нажмите в любом месте", "n^ZMiT$vLYbomMeCT$"),
+            ("клавиша И", "klaV$SI?i"),
+            ("нажмите И", "n^ZMiT$?i"),
+            ("нажмите И чтобы продолжить", "n^ZMiT$?iStobIpr^dolZIT"),
+            ("настройки интерфейса", "n^strojK$ntIrFejs@"),
+            ("на компьютере", "n@k^mPjUtIR$"),
+            ("интерактивный", "$ntIr^kTivnIj"),
+            ("О", "o"),
+        ] {
+            let ph = &parse_phrases(text, &dict)[0];
+            assert_eq!(ph.chars.iter().collect::<String>(), expected, "{text}");
+            assert_eq!(ph.chars.len(), ph.stress.len());
+        }
+        let ph = &parse_phrases("найти и заменить", &dict)[0];
+        let first = ph.chars.iter().position(|&p| p == 'i').unwrap();
+        assert!(ph.stress[first] && ph.lengthened[first]);
+    }
+
+    #[test]
+    fn dental_clusters_share_one_release() {
+        let dict = g2p::builtin_dictionary();
+        for (text, expected, stop) in [
+            ("подтвердить", "p@tV$rDiT", 't'),
+            ("подтверждение", "p@tV$rZDeN$", 't'),
+            ("отдельно", "^DeLn@", 'D'),
+            ("ответьте", "^tVeT$", 'T'),
+            ("идти", "$Ti", 'T'),
+            ("будьте", "buT$", 'T'),
+        ] {
+            let ph = &parse_phrases(text, &dict)[0];
+            assert_eq!(ph.chars.iter().collect::<String>(), expected, "{text}");
+            assert!(ph
+                .chars
+                .iter()
+                .zip(&ph.lengthened)
+                .any(|(&c, &long)| c == stop && long));
+        }
+    }
+
+    #[test]
     fn prepositions_keep_voicing_before_sonorants() {
         let dict = g2p::builtin_dictionary();
         for (text, expected) in [
@@ -2243,6 +2315,14 @@ mod tests {
             ("под окном", "p@d^knom"),
             ("под столом", "p@tst^lom"),
             ("из меню", "$zM$NU"),
+            ("об ошибке", "^b^SypK$"),
+            ("обо мне", "^b@mNe"),
+            ("О программе", "^pr^graM$"),
+            ("в сообщении", "fs@^pWeN$"),
+            ("при запуске", "pR$zapJsK$"),
+            ("перед экраном", "P$R$dIkran@m"),
+            ("над окном", "n@d^knom"),
+            ("через минуту", "Q$R$zM$nutJ"),
         ] {
             let ph = &parse_phrases(text, &dict)[0];
             assert_eq!(ph.chars.iter().collect::<String>(), expected, "{text}");
