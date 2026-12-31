@@ -163,6 +163,17 @@ pub(crate) fn recording(
         .map(|r| r.span)
 }
 
+// At a voiced join an absent pitch track is a stronger warning than a
+// large interval. Saturate the interval cost so it cannot make a gap in
+// voicing preferable to a pitch change, especially in a question.
+fn edge_pitch_cost(a: u8, b: u8, voiced: bool) -> f32 {
+    if a.min(b) < 21 {
+        return if voiced { 0.94 } else { 0.0 };
+    }
+    let step = a.abs_diff(b) as f32;
+    0.26 * step / (step + 4.0)
+}
+
 fn transition(tables: &JoinTables<'_>, left: &State, right: &State, both_voiced: bool) -> f32 {
     if consecutive(left.unit, right.unit) {
         return 0.0;
@@ -170,13 +181,7 @@ fn transition(tables: &JoinTables<'_>, left: &State, right: &State, both_voiced:
     let distance = tables.distance(&left.edges, &right.edges) as f32;
     let a = left.edges.pitch[1];
     let b = right.edges.pitch[0];
-    let pitch = if a >= 21 && b >= 21 {
-        (a.abs_diff(b) as f32 * 0.032).min(0.52)
-    } else if both_voiced {
-        0.32
-    } else {
-        0.0
-    };
+    let pitch = edge_pitch_cost(a, b, both_voiced);
     // Preserve uncut transitions. Penalize increasingly dissimilar spectra
     // more strongly when the waveform has a periodic carrier on both sides.
     let scale = if both_voiced { 1.0 } else { 0.65 };
@@ -371,6 +376,7 @@ pub(crate) fn label_syllables(
                 } else {
                     2
                 };
+                p.final_syllable = final_word && last;
                 p.syllable = Some(Syllable {
                     accented,
                     position,
@@ -466,12 +472,35 @@ struct Target {
     context: [u8; 4],
     pitch: f32,
     duration: f32,
+    timing_weight: f32,
     voiced: bool,
     vowel: bool,
     prosody: Prosody,
 }
 
 impl Target {
+    // The middle of a vowel is particularly sensitive to a pitch reset.
+    // Score the external contour separately from continuity at the splice.
+    fn vowel_cost(&self, first: &State, second: &State) -> f32 {
+        let [onset, before] = first.edges.pitch;
+        let [after, release] = second.edges.pitch;
+        let continuous = consecutive(first.unit, second.unit);
+        let mut cost = if continuous {
+            0.0
+        } else if before.min(after) < 21 {
+            0.48
+        } else {
+            let gap = before.abs_diff(after) as f32;
+            0.075 + (0.009 * gap * gap).min(0.55)
+        };
+        if self.prosody.rising && self.prosody.stressed && onset.min(release) >= 21 {
+            let change = f32::from(release) - f32::from(onset);
+            let error = (change - 7.0).abs();
+            cost += (0.012 * error * error).min(0.72);
+        }
+        cost
+    }
+
     fn cost(&self, db: &UnitDb, rec: Rec, left: bool) -> f32 {
         let f = rec.rec10;
         let [prev2, prev, next, next2] = self.context;
@@ -480,7 +509,7 @@ impl Target {
         } else {
             (next != f[6], prev != f[4], next2 != f[7])
         };
-        let duration_error = ((f[1] as f32 - self.duration) / 50.0).abs();
+        let duration_error = ((f[1] as f32 - self.duration) / 50.0).abs() * self.timing_weight;
         let pitch_error = if self.voiced && f[5] != 0 {
             let weight = if self.prosody.rising {
                 // Question recordings span a wider range. Keep more of
@@ -493,7 +522,14 @@ impl Target {
             } else {
                 0.079
             };
-            ((f[5] as f32 - self.pitch) * weight).powi(2).min(1.55)
+            let pitch = if self.vowel && self.prosody.rising && self.prosody.stressed {
+                // Begin the rise in the first half and let it peak at the
+                // release. The two halves have independent pitch labels.
+                self.pitch + if left { -3.0 } else { 1.0 }
+            } else {
+                self.pitch
+            };
+            ((f[5] as f32 - pitch) * weight).powi(2).min(1.55)
         } else if self.vowel {
             0.55
         } else {
@@ -575,8 +611,20 @@ pub(crate) fn select(
     let at = |i| context(phones.get(i).copied().unwrap_or(b'#'));
     for (i, &duration) in durations.iter().enumerate() {
         let current = phones[i + 1];
+        let phone = at(i + 1);
+        let (duration, timing_weight) = if prosody[i].syllable.is_some() {
+            db.timing.target(
+                phone,
+                phones[i],
+                phones[i + 2],
+                prosody[i].lengthened,
+                duration as f32,
+            )
+        } else {
+            (duration as f32, 1.0)
+        };
         let target = Target {
-            phone: at(i + 1),
+            phone,
             context: [
                 i.checked_sub(1).map_or_else(|| context(b'#'), at),
                 at(i),
@@ -585,7 +633,8 @@ pub(crate) fn select(
             ],
             pitch: 25.0 * prosody[i].pitch.ln(),
             prosody: prosody[i],
-            duration: 50.0 * (duration as f32).ln() - 211.0,
+            duration: 50.0 * duration.ln() - 211.0,
+            timing_weight,
             voiced: is_voiced_raw(current as char),
             vowel: is_vowel_raw(current as char),
         };
@@ -598,16 +647,28 @@ pub(crate) fn select(
             // let the context cost rank the alternatives on the inner edge.
             let expand = target.voiced
                 && (target.prosody.rising
-                    || (target.prosody.final_syllable && target.prosody.stressed));
+                    || (target.prosody.final_syllable
+                        && (target.prosody.stressed
+                            || target.prosody.syllable.is_some_and(|s| s.position == 3))));
             let before = if expand && !left { 0 } else { phones[i] };
             let after = if expand && left { 0 } else { phones[i + 2] };
             db.lookup_into(current, before, after, left, &mut ids);
+            // A sparse triphone list can include backoff recordings. When
+            // there are enough matches, keep the actual outer neighbour.
+            let expected = if left {
+                target.context[1]
+            } else {
+                target.context[2]
+            };
+            let edge = if left { 4 } else { 6 };
+            let mut matching = 0;
             candidates.clear();
             for (index, &id) in ids.iter().enumerate() {
                 if index % 256 == 255 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return None;
                 }
                 let unit = db.rec(id);
+                matching += usize::from(unit.rec10[edge] == expected);
                 let mut cost = target.cost(db, unit, left);
                 // In a voiced fricative the vowel transition identifies
                 // the consonant. A duration match before a different vowel
@@ -634,6 +695,9 @@ pub(crate) fn select(
             if candidates.is_empty() {
                 return None;
             }
+            if matching > WIDTH {
+                candidates.retain(|(unit, _)| unit.rec10[edge] == expected);
+            }
             shortlist(
                 &mut candidates,
                 rows.last().map(Vec::as_slice).unwrap_or_default(),
@@ -656,11 +720,11 @@ pub(crate) fn select(
                         let mut score =
                             earlier.cost + transition(&tables, earlier, &state, both_voiced);
                         if !left {
-                            if target.vowel && !consecutive(earlier.unit, unit) {
-                                score += 0.075;
+                            if target.vowel {
+                                score += target.vowel_cost(earlier, &state);
                             }
                             let actual = (earlier.unit.dur + unit.dur) as f32;
-                            let error = (actual / duration as f32 - 1.0).abs();
+                            let error = (actual / duration - 1.0).abs() * timing_weight.sqrt();
                             score += 1.10 * error + 0.5 * error * error;
                         }
                         if score < best {
@@ -771,6 +835,46 @@ mod tests {
         );
         assert!(mixed[0].syllable.is_none() && mixed[1].syllable.is_none());
         assert!(mixed[2].syllable.is_some());
+    }
+
+    #[test]
+    fn question_vowel_prefers_a_rise_without_a_midpoint_pitch_jump() {
+        let state = |start, pitch| State {
+            unit: Rec {
+                cid: 0,
+                start,
+                dur: 300,
+                flag: 0,
+                rec10: [0; 10],
+            },
+            cost: 0.0,
+            parent: 0,
+            edges: Edges {
+                pitch,
+                ..Edges::default()
+            },
+        };
+        let target = Target {
+            phone: context(b'e'),
+            context: [0; 4],
+            pitch: 143.0,
+            duration: 130.0,
+            timing_weight: 1.0,
+            voiced: true,
+            vowel: true,
+            prosody: Prosody {
+                rising: true,
+                stressed: true,
+                ..Default::default()
+            },
+        };
+        let first = state(0, [139, 143]);
+        let smooth = target.vowel_cost(&first, &state(700, [143, 146]));
+        for pitch in [[143, 137], [132, 146], [0, 146]] {
+            assert!(target.vowel_cost(&first, &state(700, pitch)) > smooth);
+        }
+        assert!(edge_pitch_cost(138, 0, true) > edge_pitch_cost(130, 150, true));
+        assert_eq!(edge_pitch_cost(138, 0, false), 0.0);
     }
 
     #[test]

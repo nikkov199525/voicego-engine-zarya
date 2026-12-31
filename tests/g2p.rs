@@ -78,6 +78,36 @@ fn inflected_forms_keep_their_vowels_and_stress() {
 }
 
 #[test]
+fn interface_labels_and_line_navigation() {
+    for (text, accented) in [
+        ("конец строки", "конец строки́"),
+        ("начало текущей строки", "начало текущей строки́"),
+        ("пустые строки", "пустые стро́ки"),
+        ("вы уверены", "вы уве́рены"),
+        ("ползунок", "ползуно́к"),
+        ("пользовательские настройки", "по́льзовательские настройки"),
+        ("перемещение", "перемеще́ние"),
+        ("включить подсказки", "включить подска́зки"),
+    ] {
+        assert_eq!(raw_one(text), raw_one(accented), "{text}");
+    }
+    assert_ne!(raw_one("конец стро́ки"), raw_one("конец строки"));
+    for (text, expected) in [
+        ("контекст", "#k^NTekst#"),
+        ("индикатор", "#$ND$kat@r#"),
+        ("контейнер", "#k^ntEjN$r#"),
+        ("подробнее", "#p^drobN$#"),
+        ("общее", "#opW$#"),
+        ("следующая", "#CLedJYW$#"),
+        ("следующее", "#CLedJYW$#"),
+        ("быстрее", "#bIstRe$#"),
+        ("рабочая", "#r^boQ$@#"),
+    ] {
+        assert_eq!(raw_one(text), expected, "{text}");
+    }
+}
+
+#[test]
 fn consonant_clusters_and_function_words_follow_their_context() {
     for (text, expected) in [
         ("подсказки", "#p^ckasK$#"),
@@ -88,7 +118,8 @@ fn consonant_clusters_and_function_words_follow_their_context() {
         ("двадцать четыре", "#dvac@Q$tyR$#"),
         ("будет читать", "#buD$tQ$taT#"),
         ("автомобиль", "#^ft@m^BiL#"),
-        ("вы уверены", "#vIJV$RenI#"),
+        ("вы уверены", "#vIJVeR$nI#"),
+        ("вы увере́ны", "#vIJV$RenI#"),
         ("вы", "#vy#"),
         ("на столе", "#n@st^Le#"),
         ("на стол", "#n^stol#"),

@@ -117,6 +117,13 @@ For Russian words it also scores the phone's position in the syllable,
 the syllable's position in the phrase and the accent of the whole syllable.
 A length flag helps select a single sustained fragment for a merged pair of
 sounds. A pause and a sentence ending have separate pitch targets.
+
+When an extended index is available the reader estimates typical durations
+and their variation from the voice's own recordings, grouped by the phone,
+its length mark and its two neighbouring sound classes. Sparse contexts keep
+the unmodified duration target. The two pitch labels at a join guide the
+search for a matching waveform period. The PCM still determines whether
+there is enough periodic energy to crossfade voiced cycles.
 Before dropping a candidate, the selector also checks for continuations
 of the previous recording. Adjacent units from one uninterrupted recording
 share one PCM boundary even if the labels differ by up to three 0.1 ms
