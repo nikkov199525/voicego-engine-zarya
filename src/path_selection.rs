@@ -320,19 +320,23 @@ pub(crate) fn label_syllables(
             // Blend with the phrase curve to retain a gradual rise and fall.
             let tone = plan[nucleus];
             let previous_accent = k > 0 && plan[syllables[k - 1].1].stressed;
-            let anchor = if final_word && tone.rising {
+            let question = final_word && tone.rising;
+            let lead = last_accent.is_some_and(|s| k < s);
+            let anchor = if question {
+                // In a question the melody belongs to the whole final
+                // word. Its approach depends on how many vowels remain.
                 if accented {
-                    322.0
-                } else if last_accent.is_some_and(|peak| k < peak) {
-                    // Reserve the high target for the stressed syllable.
-                    // A high pretonic vowel masks the question rise.
-                    212.0
+                    if last {
+                        289.0
+                    } else {
+                        303.0
+                    }
                 } else if last {
-                    185.0
+                    202.0
                 } else if k + 2 == syllables.len() {
-                    255.0
+                    245.0
                 } else {
-                    275.0
+                    279.0
                 }
             } else if final_word {
                 if first && initial_word && accented {
@@ -356,25 +360,24 @@ pub(crate) fn label_syllables(
                 218.0
             };
             for (j, p) in plan[left..right].iter_mut().enumerate() {
-                if !(initial_word && final_word && syllables.len() <= 2 && !tone.rising) {
-                    let after_peak = tone.rising
-                        && !accented
-                        && j == 0
-                        && k > 0
+                if question {
+                    // Carry the peak through a sonorant after the accent.
+                    // Give the weak vowel its own falling release.
+                    let carry = previous_accent
+                        && left + j < nucleus
                         && matches!(
-                            phones[left],
+                            phones[left + j],
                             'r' | 'R' | 'l' | 'L' | 'm' | 'M' | 'n' | 'N' | 'j'
-                        )
-                        && left == syllables[k - 1].1 + 1
-                        && previous_accent;
-                    let blend = if after_peak {
-                        0.18
-                    } else if tone.rising && accented {
-                        0.38
+                        );
+                    p.pitch = if carry {
+                        310.0
+                    } else if lead {
+                        p.pitch * 0.2 + anchor * 0.8
                     } else {
-                        0.6
+                        anchor
                     };
-                    p.pitch += (anchor - p.pitch) * blend;
+                } else if !(initial_word && final_word && syllables.len() <= 2) {
+                    p.pitch += (anchor - p.pitch) * 0.6;
                 }
                 let phone = if p.initial {
                     0
@@ -460,7 +463,7 @@ impl Prosody {
                 cost += 0.045;
             }
             if !vowel && self.rising != rising && self.final_word {
-                cost += 0.045;
+                cost += 0.38;
             }
         }
         if vowel {
@@ -471,7 +474,13 @@ impl Prosody {
                 cost += 0.11;
             }
             if self.rising != rising {
-                cost += if self.stressed { 0.26 } else { 0.08 };
+                cost += if self.rising && self.syllable.is_some() {
+                    0.59
+                } else if self.stressed {
+                    0.26
+                } else {
+                    0.08
+                };
             }
         }
         cost
@@ -506,10 +515,52 @@ impl Target {
         };
         if self.prosody.rising && self.prosody.stressed && onset.min(release) >= 21 {
             let change = f32::from(release) - f32::from(onset);
-            let error = (change - 7.0).abs();
+            let desired = if self.prosody.syllable.is_some() {
+                5.0
+            } else {
+                7.0
+            };
+            let error = (change - desired).abs();
             cost += (0.012 * error * error).min(0.72);
+            if self.prosody.final_word && self.prosody.syllable.is_some() {
+                // A rising interval can still end below the intended
+                // register. Leave room for the following voiced release.
+                cost += 0.06 * (self.pitch + 2.0 - f32::from(release)).clamp(0.0, 5.0);
+            }
         }
         cost
+    }
+
+    // A weak vowel at the end of a question may need two different
+    // recordings. Match the approach from the accented syllable on
+    // the left and a genuine word-final release on the right.
+    fn release_cost(&self, f: &[u8; 10], left: bool) -> f32 {
+        if !self.vowel
+            || !self.prosody.rising
+            || self.prosody.stressed
+            || self.prosody.syllable.is_none()
+        {
+            return 0.0;
+        }
+        let [prev2, prev, next, _] = self.context;
+        if !self.prosody.last {
+            return if f[4] != prev || f[6] != next {
+                0.30
+            } else {
+                0.0
+            };
+        }
+        let terminal = (f[9] >> 3) & 7 == 4;
+        if left {
+            if self.prosody.lengthened && (f[3] != prev2 || !terminal) {
+                return 0.53;
+            }
+        } else if f[8] & 7 != 4 || f[2] != 1 {
+            return 0.82;
+        } else if !terminal {
+            return 0.4;
+        }
+        0.0
     }
 
     fn cost(&self, db: &UnitDb, rec: Rec, left: bool) -> f32 {
@@ -533,10 +584,22 @@ impl Target {
             } else {
                 0.079
             };
-            let pitch = if self.vowel && self.prosody.rising && self.prosody.stressed {
+            let pitch = if self.prosody.syllable.is_some()
+                && self.vowel
+                && self.prosody.rising
+                && self.prosody.last
+                && self.prosody.lengthened
+                && !self.prosody.stressed
+            {
+                self.pitch - 4.0
+            } else if self.vowel && self.prosody.rising && self.prosody.stressed {
                 // Begin the rise in the first half and let it peak at the
                 // release. The two halves have independent pitch labels.
-                self.pitch + if left { -3.0 } else { 1.0 }
+                if self.prosody.syllable.is_some() {
+                    self.pitch + if left { -1.0 } else { 2.0 }
+                } else {
+                    self.pitch + if left { -3.0 } else { 1.0 }
+                }
             } else {
                 self.pitch
             };
@@ -565,6 +628,7 @@ impl Target {
             + pitch_error
             + context_cost
             + self.prosody.cost(&f, self.vowel)
+            + self.release_cost(&f, left)
     }
 }
 
@@ -623,6 +687,22 @@ pub(crate) fn select(
     for (i, &duration) in durations.iter().enumerate() {
         let current = phones[i + 1];
         let phone = at(i + 1);
+        // A reduced vowel between two soft sonorants (времени,
+        // меню) carries a brief transition instead of a separate beat.
+        let soft_sonorant = |c| matches!(c, b'N' | b'M' | b'L' | b'R');
+        let duration = if prosody[i].rising
+            && prosody[i].syllable.is_some()
+            && current == b'$'
+            && !prosody[i].last
+            && !prosody[i].initial
+            && !prosody[i].lengthened
+            && soft_sonorant(phones[i])
+            && soft_sonorant(phones[i + 2])
+        {
+            duration.min(400.0)
+        } else {
+            duration
+        };
         let (duration, timing_weight) = if prosody[i].syllable.is_some() {
             db.timing.target(
                 phone,
@@ -853,6 +933,43 @@ mod tests {
         );
         assert!(mixed[0].syllable.is_none() && mixed[1].syllable.is_none());
         assert!(mixed[2].syllable.is_some());
+    }
+
+    #[test]
+    fn question_tail_matches_the_approach_and_release_independently() {
+        let mut target = Target {
+            phone: context(b'$'),
+            context: [context(b'e'), context(b'N'), context(b'#'), context(b'#')],
+            pitch: 133.0,
+            duration: 146.0,
+            timing_weight: 1.0,
+            voiced: true,
+            vowel: true,
+            prosody: Prosody {
+                syllable: Some(Syllable::default()),
+                lengthened: true,
+                rising: true,
+                last: true,
+                final_word: true,
+                ..Prosody::default()
+            },
+        };
+        let mut record = [0; 10];
+        record[2] = 1;
+        record[3] = context(b'e');
+        record[8] = 4;
+        record[9] = 4 << 3;
+        assert_eq!(target.release_cost(&record, true), 0.0);
+        assert_eq!(target.release_cost(&record, false), 0.0);
+        record[3] = context(b'a');
+        assert!(target.release_cost(&record, true) > 0.0);
+        assert_eq!(target.release_cost(&record, false), 0.0);
+        record[3] = context(b'e');
+        record[2] = 2;
+        assert_eq!(target.release_cost(&record, true), 0.0);
+        assert!(target.release_cost(&record, false) > 0.0);
+        target.prosody.rising = false;
+        assert_eq!(target.release_cost(&record, false), 0.0);
     }
 
     #[test]

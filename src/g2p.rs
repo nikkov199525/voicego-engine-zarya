@@ -40,6 +40,7 @@ pub struct Segment {
 
 pub(crate) struct PlannedSegment {
     pub segment: Segment,
+    pub falling_question: bool,
     pub features: Vec<PhoneFeatures>,
 }
 
@@ -48,6 +49,7 @@ pub(crate) struct PhoneFeatures {
     pub english: bool,
     pub initialism: bool,
     pub proclitic: bool,
+    pub attach_to_next: bool,
     pub final_i: bool,
     pub question_onset: bool,
     pub fixed: bool,
@@ -2957,7 +2959,7 @@ fn word_to_phones_ctx(
         .collect();
     let latin = lw.chars().any(|c| c.is_ascii_alphabetic());
     let weak = marked_stress.is_none()
-        && next.is_some()
+        && next.is_some_and(|s| latin || !matches!(s, "же" | "ли" | "бы"))
         && if latin {
             matches!(
                 lw.as_str(),
@@ -3603,6 +3605,38 @@ fn tok_surface(kind: &TokKind) -> Option<String> {
     }
 }
 
+// Interrogatives at the end of a phrase can carry a falling accent.
+// Only skip enclitics attached to that word. "Почему сейчас?" still
+// puts a rising accent on сейчас, while "А почему же?" does not.
+fn ends_in_interrogative(tokens: &[Tok]) -> bool {
+    for (i, t) in tokens.iter().enumerate().rev() {
+        let TokKind::Word(w) = &t.kind else {
+            return false;
+        };
+        if i + 1 < tokens.len() && t.pause_after > 0 {
+            return false;
+        }
+        let clean;
+        let word = if w.contains('\u{301}') {
+            clean = w.replace('\u{301}', "");
+            clean.as_str()
+        } else {
+            w.as_str()
+        };
+        match word {
+            "же" | "бы" | "ли" => continue,
+            "кто" | "что" | "как" | "где" | "когда" | "почему" | "зачем" | "куда" | "откуда"
+            | "сколько" | "кому" | "кого" | "кем" | "чему" | "чего" | "чем" | "чей" | "чья"
+            | "чьи" | "чьё" | "какой" | "какое" | "какие" | "какого" | "какому" | "каким"
+            | "каких" | "какими" | "какую" | "каком" | "неужели" => {
+                return true
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn is_letter_label(s: &str) -> bool {
     matches!(
         s,
@@ -3844,6 +3878,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
             })
             .collect();
         return vec![PlannedSegment {
+            falling_question: false,
             features: phones
                 .chars()
                 .map(|c| PhoneFeatures {
@@ -4192,7 +4227,8 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     None
                 };
                 let mut lengthened = Vec::new();
-                let ph = word_to_phones_ctx(&w, dict, previous_word, prev, next, &mut lengthened);
+                let mut ph =
+                    word_to_phones_ctx(&w, dict, previous_word, prev, next, &mut lengthened);
                 let latin = w.bytes().any(|b| b.is_ascii_alphabetic());
                 let initialism = matches!(word_key.as_str(), "nvda" | "cpu" | "gpu" | "usb");
                 let fixed = dict
@@ -4204,6 +4240,37 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 } else {
                     None
                 };
+                if latin
+                    && prev.is_some_and(|p| crate::english::retract_initial_i(p, &word_key))
+                    && features
+                        .last()
+                        .is_some_and(|f| f.english && f.spelled.is_none())
+                    && matches!(items.last(), Some(TargetItem::Phone(p)) if
+                        matches!(p.sym.as_str(), "t" | "d" | "s" | "z" | "n" | "p" | "f" | "v"))
+                {
+                    if let [(first, _), (last, _)] = ph.as_mut_slice() {
+                        if first == "i" && matches!(last.as_str(), "z" | "t") {
+                            *first = "y".to_string();
+                        }
+                    }
+                }
+                // A weak particle joins its host for prosody only. Keep
+                // the lexical boundary for clients that request words.
+                if !fixed
+                    && matches!(word_key.as_str(), "же" | "бы" | "ли")
+                    && matches!(items.last(), Some(TargetItem::Phone(_)))
+                {
+                    if let Some(host) = features
+                        .last_mut()
+                        .filter(|f| !f.english && f.spelled.is_none())
+                    {
+                        host.attach_to_next = true;
+                        let weak = if word_key == "ли" { "$" } else { "I" };
+                        if let Some(vowel) = ph.last_mut() {
+                            *vowel = (weak.to_owned(), false);
+                        }
+                    }
+                }
                 // The closure of a final soft т is already present in
                 // the following ч. Only join an uninterrupted Russian
                 // word pair. Keep the word boundary on the preceding sound.
@@ -4258,6 +4325,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                         // In об ошибке the initial vowel stays open, but
                         // the final б remains voiced before the next vowel.
                         proclitic: proclitic && pi > 0,
+                        attach_to_next: false,
                         final_i: last && word_key.ends_with('и'),
                         question_onset: false,
                         lengthened: lengthened.binary_search(&pi).is_ok(),
@@ -4274,15 +4342,21 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
         }
         // The last word carries the question rise. Its onset starts
         // a new prosodic group even if there is no audible pause.
-        if question {
+        let falling_question = question && ends_in_interrogative(tokens);
+        if question && !falling_question {
             if let Some(last) = items
                 .iter()
                 .rposition(|t| matches!(t, TargetItem::Phone(_)))
             {
-                if let Some(boundary) = items[..last].iter().rposition(|t| match t {
-                    TargetItem::Phone(p) => p.words_after,
-                    TargetItem::PauseMs(_) => true,
-                }) {
+                if let Some(boundary) =
+                    items[..last]
+                        .iter()
+                        .zip(&features)
+                        .rposition(|(t, f)| match t {
+                            TargetItem::Phone(p) => p.words_after && !f.attach_to_next,
+                            TargetItem::PauseMs(_) => true,
+                        })
+                {
                     features[boundary + 1].question_onset = true;
                 }
             }
@@ -4314,6 +4388,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
         }
         tokens.clear();
         PlannedSegment {
+            falling_question,
             segment: Segment {
                 items,
                 trailing_pause_ms: trailing_ms,
