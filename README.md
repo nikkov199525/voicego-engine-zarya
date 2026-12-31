@@ -149,8 +149,8 @@ spoken dots. In a two-part version like `версия 1.02`, the voice pauses
 before the two-digit minor version and reads the leading zero. Short fields
 such as `1.2` and longer version sequences such as `1.2.3` stay together.
 
-A voice pack may supply `extra_stress.tsv` beside `meta.tsv`. This optional
-file fills gaps in Russian stress without replacing existing pronunciations,
+A voice pack may supply `extra_stress.tsv` and a compact `stress.zlex` beside
+`meta.tsv`. They fill gaps in Russian stress without replacing pronunciations,
 homographs or user entries. See [the format](docs/DICTIONARIES.md).
 
 Built-in dictionaries live in `dicts/*.tsv` and are overlaid by

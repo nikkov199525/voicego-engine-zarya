@@ -76,6 +76,46 @@ fn pack_hints_fill_gaps_without_replacing_dictionary_or_context() {
 }
 
 #[test]
+fn indexed_forms_are_exact_and_respect_overrides() {
+    let dir = temp_dir("bulk_forms");
+    let file = dir.join("stress.zlex");
+    let text = dir.join("extra_stress.tsv");
+    let forms = "замок\t1\nкалунари\t1\nмама\t2\nмуланари\t2\n";
+    fs::write(
+        &file,
+        zarya_tts::stress_index::compile(forms.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let mut d = g2p::builtin_dictionary();
+    let old = d.stats();
+    let lock = raw_text("дверной замок", &d);
+    let unlisted = raw_text("калунария", &d);
+    fs::write(&text, "муланари\t0").unwrap();
+    assert!(d.merge_pack_stress(&dir).is_err());
+    assert_eq!(d.stats().stress, old.stress);
+    fs::write(&text, "муланари\t4").unwrap();
+    assert_eq!(d.merge_pack_stress(&dir).unwrap(), 2);
+    assert_eq!(d.merge_pack_stress(&dir).unwrap(), 0);
+    assert_eq!(d.stats().stress, old.stress + 2);
+    assert_eq!(raw_text("дверной замок", &d), lock);
+    assert_eq!(raw_text("мама", &d), "#mam@#");
+    assert_eq!(raw_text("калунари", &d), raw_text("ка́лунари", &d));
+    assert_ne!(raw_text("калунари", &d), raw_text("калунари́", &d));
+    assert_eq!(raw_text("калунария", &d), unlisted);
+    assert_eq!(raw_text("муланари", &d), raw_text("муланари́", &d));
+    let mut other = d.clone();
+    other.load_str("калунари\t3").unwrap();
+    assert_eq!(raw_text("калунари", &other), raw_text("калуна́ри", &d));
+    assert_ne!(raw_text("калунари", &other), raw_text("калунари", &d));
+    assert_eq!(other.stats().stress, old.stress + 2);
+    fs::write(file, "bad").unwrap();
+    let mut clean = g2p::builtin_dictionary();
+    assert!(clean.merge_pack_stress(&dir).is_err());
+    assert_eq!(clean.stats().stress, old.stress);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn stress_override_changes_raw_phone() {
     let mut dict = g2p::builtin_dictionary();
     assert_eq!(raw_text("мама", &dict), "#mam@#");

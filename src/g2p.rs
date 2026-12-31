@@ -95,6 +95,7 @@ pub struct Dictionary {
     // Voice-specific stress is only a fallback. It must not change the
     // suffix model or the priority of explicit and contextual readings.
     pack_stress: std::sync::Arc<HashMap<String, u8>>,
+    form_index: Option<std::sync::Arc<crate::stress_index::Index>>,
     homographs: HashMap<String, Vec<HomographRule>>,
     abbreviations: HashMap<String, String>,
     numbers: HashMap<String, Vec<String>>,
@@ -236,12 +237,27 @@ impl Dictionary {
         }
     }
 
+    fn indexed_forms(&self) -> usize {
+        let Some(index) = self.form_index.as_ref() else {
+            return 0;
+        };
+        let protected: HashSet<_> = self
+            .words
+            .keys()
+            .chain(self.homographs.keys())
+            .chain(self.abbreviations.keys())
+            .chain(self.pack_stress.keys())
+            .collect();
+        index.len - protected.iter().filter(|w| index.get(w).is_some()).count()
+    }
+
     pub fn stats(&self) -> DictionaryStats {
         let additional = self
             .pack_stress
             .keys()
             .filter(|w| !self.words.contains_key(*w))
-            .count();
+            .count()
+            + self.indexed_forms();
         DictionaryStats {
             words: self.words.len() + additional,
             stress: self.words.values().filter(|e| e.stress.is_some()).count() + additional,
@@ -539,10 +555,15 @@ impl Dictionary {
     /// file is independent of the built-in and user dictionaries. Parse it
     /// completely before committing any changes.
     pub fn merge_pack_stress(&mut self, pack: &std::path::Path) -> Result<usize, String> {
+        let forms = if self.form_index.is_none() {
+            crate::stress_index::Index::load(pack)?
+        } else {
+            None
+        };
         let path = pack.join("extra_stress.tsv");
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         let mut extra = HashMap::with_capacity(text.lines().count());
@@ -589,11 +610,18 @@ impl Dictionary {
                 ));
             }
         }
-        let added = extra.len();
+        let mut added = extra.len();
+        if let Some(index) = &self.form_index {
+            added -= extra.keys().filter(|w| index.get(w).is_some()).count();
+        }
         if self.pack_stress.is_empty() {
             self.pack_stress = std::sync::Arc::new(extra);
         } else {
             std::sync::Arc::make_mut(&mut self.pack_stress).extend(extra);
+        }
+        if let Some(index) = forms {
+            self.form_index = Some(std::sync::Arc::new(index));
+            added += self.indexed_forms();
         }
         Ok(added)
     }
@@ -2223,36 +2251,105 @@ fn stress_of_word_ctx(
     if vpos.len() == 1 {
         return Some(0);
     }
-    if let Some(&stress) = dict.pack_stress.get(word) {
-        return Some(stress as usize);
+    if !dict.words.contains_key(word)
+        && !dict.homographs.contains_key(word)
+        && !dict.abbreviations.contains_key(word)
+    {
+        if let Some(&stress) = dict.pack_stress.get(word) {
+            return Some(stress as usize);
+        }
+        if let Some(stress) = dict.form_index.as_ref().and_then(|index| index.get(word)) {
+            return Some(stress);
+        }
     }
-    // Keep the accent of -ировать in short participles, past forms and
-    // action nouns. This has to precede the general -ание rule.
+    // Most -ировать verbs keep и. A smaller class alternates between
+    // формирова́ть, формиро́ванный and формирова́ние. Test the full stem
+    // so that, for instance, информировать keeps its own accent.
     if let Some((stem, ending)) = word.rsplit_once("ирова") {
-        if matches!(
+        let ending = ending
+            .strip_suffix("ся")
+            .or_else(|| ending.strip_suffix("сь"))
+            .unwrap_or(ending);
+        let participle = matches!(
             ending,
-            "ть" | "ться"
-                | "л"
-                | "ла"
-                | "ло"
-                | "ли"
-                | "н"
-                | "на"
+            "н" | "на"
                 | "но"
                 | "ны"
                 | "нный"
                 | "нная"
                 | "нное"
                 | "нные"
-                | "ние"
-                | "ния"
-                | "нию"
-                | "нии"
-                | "нием"
-                | "ний"
-                | "ниях"
-        ) {
-            return Some(stem.chars().filter(|&c| is_vowel_char(c)).count());
+                | "нного"
+                | "нной"
+                | "нных"
+                | "нному"
+                | "нным"
+                | "нными"
+                | "нную"
+                | "нном"
+                | "нною"
+        );
+        if participle
+            || ending.starts_with("вш")
+            || matches!(
+                ending,
+                "ть" | "в"
+                    | "л"
+                    | "ла"
+                    | "ло"
+                    | "ли"
+                    | "ние"
+                    | "ния"
+                    | "нию"
+                    | "нии"
+                    | "нием"
+                    | "ний"
+                    | "ниях"
+                    | "ниям"
+                    | "ниями"
+            )
+        {
+            let alternating = matches!(
+                stem,
+                "форм"
+                    | "сформ"
+                    | "переформ"
+                    | "расформ"
+                    | "доформ"
+                    | "трен"
+                    | "натрен"
+                    | "потрен"
+                    | "вытрен"
+                    | "оттрен"
+                    | "сорт"
+                    | "отсорт"
+                    | "рассорт"
+                    | "пересорт"
+                    | "групп"
+                    | "сгрупп"
+                    | "разгрупп"
+                    | "перегрупп"
+                    | "марк"
+                    | "промарк"
+                    | "замарк"
+                    | "перемарк"
+                    | "маск"
+                    | "замаск"
+                    | "демаск"
+                    | "прем"
+                    | "команд"
+            );
+            let first = stem.chars().filter(|&c| is_vowel_char(c)).count();
+            return Some(
+                first
+                    + if !alternating {
+                        0
+                    } else if participle {
+                        1
+                    } else {
+                        2
+                    },
+            );
         }
     }
     // Rule heuristics.
@@ -2729,8 +2826,42 @@ fn word_to_phones_ctx(
     }
     let homograph =
         marked_stress.or_else(|| resolve_homograph_stress(&lw, previous_word, prev, next, dict));
-    let stress = stress_of_word_ctx(&lw, dict, homograph).unwrap_or(0);
-    let mut w: String = lw.clone();
+    let mut w = lw.clone();
+    // In the full adjective and the noun the first syllable has ё.
+    // Keep легко́, легка́, легки́ and compounds such as легково́й separate.
+    if homograph.is_none()
+        && !dict
+            .words
+            .get(&lw)
+            .is_some_and(|entry| entry.stress.is_some())
+        && lw.strip_prefix("легк").is_some_and(|end| {
+            matches!(
+                end,
+                "ий" | "ая"
+                    | "ое"
+                    | "ие"
+                    | "им"
+                    | "ими"
+                    | "их"
+                    | "ую"
+                    | "ой"
+                    | "ою"
+                    | "ого"
+                    | "ому"
+                    | "ом"
+                    | "ость"
+                    | "ости"
+                    | "остью"
+                    | "остей"
+                    | "остям"
+                    | "остями"
+                    | "остях"
+            )
+        })
+    {
+        w = lw.replacen("легк", "лёгк", 1);
+    }
+    let stress = stress_of_word_ctx(&w, dict, homograph).unwrap_or(0);
     let exc: [&str; 7] = [
         "много",
         "строго",
@@ -2758,6 +2889,13 @@ fn word_to_phones_ctx(
     w = w.replace("шепот", "шёпот").replace("желтый", "жёлтый");
     if marked_stress.is_none() && w.starts_with("щелк") && stress == 0 {
         w = w.replacen("щелк", "щёлк", 1);
+    }
+    // These stems use a fricative even in forms without a phone override.
+    if ["мягк", "мягч", "легк", "лёгк", "легч"]
+        .iter()
+        .any(|stem| w.starts_with(stem))
+    {
+        w = w.replacen('г', "х", 1);
     }
     // At the start of ввод and ввести the fricative has one release.
     // Keep softness from the second letter. Do not merge across words.

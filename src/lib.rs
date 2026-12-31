@@ -13,6 +13,7 @@ mod path_selection;
 pub mod psola;
 pub mod selector;
 pub mod simd;
+pub mod stress_index;
 pub mod style;
 pub mod synth;
 pub mod unitdb;
