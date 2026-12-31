@@ -47,6 +47,7 @@ pub(crate) struct PlannedSegment {
 pub(crate) struct PhoneFeatures {
     pub english: bool,
     pub initialism: bool,
+    pub proclitic: bool,
     pub lengthened: bool,
     pub stressed: bool,
     pub spelled: Option<char>,
@@ -2725,7 +2726,8 @@ pub fn apply_voicing_chars(cs: &mut [char]) {
     }
 }
 
-pub(crate) fn apply_word_voicing(cs: &mut [char], ends: &[bool], english: bool) {
+pub(crate) fn apply_word_voicing(cs: &mut [char], ends: &[bool], features: &[PhoneFeatures]) {
+    let english = features.first().is_some_and(|f| f.english);
     if english {
         // A Latin word is pronounced as a self-contained accented word;
         // its final obstruents and clusters have the same voiced/unvoiced
@@ -2747,8 +2749,12 @@ pub(crate) fn apply_word_voicing(cs: &mut [char], ends: &[bool], english: bool) 
             continue;
         }
         let next = cs[i + 1];
-        // A one-phone preposition is joined to the following word.
-        if i > start && (!is_obstruent_raw(next) || matches!(next, 'v' | 'V')) {
+        // A weak preposition joins the following word. Its final
+        // consonant still assimilates before an obstruent in that word.
+        if i > start
+            && !features[i].proclitic
+            && (!is_obstruent_raw(next) || matches!(next, 'v' | 'V'))
+        {
             if let Some(devoiced) = raw_devoice(cs[i]) {
                 cs[i] = devoiced;
             }
@@ -2845,6 +2851,10 @@ fn word_to_phones_ctx(
                     | "с"
                     | "со"
                     | "от"
+                    | "под"
+                    | "мы"
+                    | "ты"
+                    | "вы"
                     | "до"
                     | "из"
                     | "без"
@@ -3095,7 +3105,9 @@ fn word_to_phones_ctx(
                 || (c == 'и' && (i == 0 || prev_char.is_some_and(is_vowel_char)))
                 || prev_phoneme_soft;
             let after_hard_sib = matches!(prev_char, Some('ж') | Some('ш') | Some('ц'));
-            let first_pretonic = weak || vord + 1 == stress as i32;
+            // Word-initial unstressed а/о retain the open pretonic
+            // quality even two or more syllables before the stress.
+            let first_pretonic = i == 0 || weak || vord + 1 == stress as i32;
             // Keep the glide before an accent, after a separating sign and
             // initially. Unstressed vowel sequences often have no glide.
             let hiatus = prev_char.is_some_and(is_vowel_char);
@@ -3162,13 +3174,10 @@ fn word_to_phones_ctx(
                 'е' => 'I',
                 _ => '\0',
             };
-            // Only contract two *unstressed* vowels. Preserve the ordinal
-            // above for every written vowel, including a contracted one.
-            if !stressed
-                && prev_char == Some('и')
-                && out.last() == Some(&'$')
-                && matches!(raw, '$' | 'Y')
-            {
+            // Contract identical weak vowels in -ие and -ия. The rounded
+            // second vowel of -ию keeps a separate articulation. Preserve
+            // the ordinal above even when two vowels share a nucleus.
+            if !stressed && prev_char == Some('и') && out.last() == Some(&'$') && raw == '$' {
                 out.pop();
                 lengthened.push(out.len());
             }
@@ -3194,6 +3203,18 @@ fn word_to_phones_ctx(
             || (c == 'з' && i + 1 < n && chars[i + 1] == 'ж')
         {
             out.push('Z');
+            prev_phoneme_soft = false;
+            i += 2;
+            continue;
+        }
+        // In -тск-, -дск-, -тст- and -дст- the closure and the
+        // following sibilant form one affricate, as in детский and
+        // подсказка. Keep the two sounds in подсветка and отсылка.
+        if matches!(c, 'т' | 'д')
+            && chars.get(i + 1) == Some(&'с')
+            && matches!(chars.get(i + 2), Some('к' | 'т'))
+        {
+            out.push('c');
             prev_phoneme_soft = false;
             i += 2;
             continue;
@@ -3809,6 +3830,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                             }));
                             features.push(PhoneFeatures {
                                 spelled: Some(c),
+                                proclitic: false,
                                 lengthened: false,
                                 stressed: crate::selector::is_stressed_vowel_raw(sym),
                                 english: false,
@@ -3927,7 +3949,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     items.push(TargetItem::PauseMs(ms));
                     features.push(PhoneFeatures::default());
                 }
-                let english_key = w.to_ascii_lowercase();
+                let word_key = w.to_lowercase();
                 if spell_abbreviation(&w, dict) {
                     for (letter_index, letter) in w.chars().enumerate() {
                         if letter_index > 0 {
@@ -3951,6 +3973,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                                 english: true,
                                 stressed: crate::selector::is_stressed_vowel_raw(sym),
                                 spelled: Some(letter.to_ascii_lowercase()),
+                                proclitic: false,
                                 lengthened: false,
                                 initialism: false,
                             });
@@ -3990,18 +4013,47 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                 let mut lengthened = Vec::new();
                 let ph = word_to_phones_ctx(&w, dict, previous_word, prev, next, &mut lengthened);
                 let latin = w.bytes().any(|b| b.is_ascii_alphabetic());
-                let initialism = matches!(english_key.as_str(), "nvda" | "cpu" | "gpu" | "usb");
+                let initialism = matches!(word_key.as_str(), "nvda" | "cpu" | "gpu" | "usb");
                 let spelled = if latin
                     && w.len() == 1
                     && !dict
                         .words
-                        .get(&english_key)
+                        .get(&word_key)
                         .is_some_and(|e| e.phones.is_some())
                 {
-                    english_key.chars().next()
+                    word_key.chars().next()
                 } else {
                     None
                 };
+                // The closure of a final soft т is already present in
+                // the following ч. Only join an uninterrupted Russian
+                // word pair. Keep the word boundary on the preceding sound.
+                if !latin
+                    && ph.first().is_some_and(|(p, _)| p == "Q")
+                    && items.len() >= 2
+                    && matches!(items.last(), Some(TargetItem::Phone(p)) if p.words_after && p.sym == "T")
+                    && features
+                        .last()
+                        .is_some_and(|f| !f.english && f.spelled.is_none())
+                {
+                    let before = items.len() - 2;
+                    if let TargetItem::Phone(p) = &mut items[before] {
+                        if !p.words_after {
+                            p.words_after = true;
+                            items.pop();
+                            features.pop();
+                        }
+                    }
+                }
+                let proclitic = next.is_some()
+                    && matches!(
+                        word_key.as_str(),
+                        "на" | "во" | "за" | "по" | "ко" | "со" | "до" | "под" | "из" | "без"
+                    )
+                    && !dict
+                        .words
+                        .get(&word_key)
+                        .is_some_and(|e| e.phones.is_some());
                 let n = ph.len();
                 for (pi, (sym, stressed)) in ph.into_iter().enumerate() {
                     let last = pi + 1 == n;
@@ -4011,6 +4063,7 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     }));
                     features.push(PhoneFeatures {
                         english: latin,
+                        proclitic,
                         lengthened: lengthened.binary_search(&pi).is_ok(),
                         initialism,
                         stressed,
@@ -4021,6 +4074,28 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
             if pause > 0 {
                 items.push(TargetItem::PauseMs(pause));
                 features.push(PhoneFeatures::default());
+            }
+        }
+        // An unstressed preposition and its host share the same stress
+        // group. Only the vowel immediately before an accent is open.
+        // Work from the final phone plan so explicit marks, numbers and
+        // contextual dictionary readings all determine the next stress.
+        let mut next_vowel = None;
+        for (item, f) in items.iter_mut().zip(&features).rev() {
+            match item {
+                TargetItem::Phone(p) if !f.english && f.spelled.is_none() => {
+                    if f.proclitic && p.sym == "^" && next_vowel == Some(false) {
+                        p.sym = "@".into();
+                    }
+                    if p.sym
+                        .chars()
+                        .next()
+                        .is_some_and(crate::selector::is_vowel_raw)
+                    {
+                        next_vowel = Some(f.stressed);
+                    }
+                }
+                _ => next_vowel = None,
             }
         }
         tokens.clear();

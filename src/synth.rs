@@ -2150,6 +2150,40 @@ mod tests {
     }
 
     #[test]
+    fn question_rise_is_reserved_for_the_accented_syllable() {
+        let dict = g2p::builtin_dictionary();
+        for text in [
+            "Сохранить изменения?",
+            "Открыть документ?",
+            "Закрыть приложение?",
+        ] {
+            let phrase = &parse_phrases(text, &dict)[0];
+            let plan = phrase.pitch_plan(&vec![700.0; phrase.chars.len()]);
+            let peak = plan.iter().rposition(|p| p.stressed).unwrap();
+            let before = phrase.chars[..peak]
+                .iter()
+                .rposition(|&c| selector::is_vowel_raw(c))
+                .unwrap();
+            assert!(plan[peak].rising);
+            assert!(plan[peak].pitch > plan[before].pitch * 1.3, "{text}");
+        }
+    }
+
+    #[test]
+    fn prepositions_keep_voicing_before_sonorants() {
+        let dict = g2p::builtin_dictionary();
+        for (text, expected) in [
+            ("под руку", "p^drukJ"),
+            ("под окном", "p@d^knom"),
+            ("под столом", "p@tst^lom"),
+            ("из меню", "$zM$NU"),
+        ] {
+            let ph = &parse_phrases(text, &dict)[0];
+            assert_eq!(ph.chars.iter().collect::<String>(), expected, "{text}");
+        }
+    }
+
+    #[test]
     fn greeting_keeps_the_accent_on_a_and_a_reduced_vowel_after_soft_t() {
         let dict = g2p::builtin_dictionary();
         for text in ["Здравствуйте", "Здравствуйте, Анна.", "Здравствуйте!"]
@@ -2628,7 +2662,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                 g2p::apply_word_voicing(
                     &mut chars[run_start..run_end],
                     &ends[run_start..run_end],
-                    language,
+                    &features[run_start..run_end],
                 );
                 // Letter names participate in Russian voicing on both
                 // sides of a language boundary, as in "F12" and "плюс B".
