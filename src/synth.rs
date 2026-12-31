@@ -1409,6 +1409,7 @@ struct Phrase {
     pause_ms: Option<u32>,
     is_seg_end: bool,
     question: bool,
+    falling_question: bool,
     exclaim: bool,
     seg: usize,
     segment_gap_ms: u32,
@@ -1559,14 +1560,12 @@ impl Phrase {
                 self.chars.as_slice(),
                 ['x', 'a', 'J', ..] | ['v', 'E', 'r', ..]
             );
-        let plain_question = matches!(
-            self.chars.as_slice(),
-            ['S', 't', 'o'] | ['k', 't', 'o'] | ['k', 'a', 'k'] | ['g', 'D', 'e']
-        ) || (wh_opening
-            && matches!(
-                &self.chars[last_word_start..],
-                ['j', 'U'] | [.., 'a', 'j', 'l']
-            ));
+        let plain_question = self.falling_question
+            || (wh_opening
+                && matches!(
+                    &self.chars[last_word_start..],
+                    ['j', 'U'] | [.., 'a', 'j', 'l']
+                ));
         let mut out = Vec::with_capacity(n);
         for (i, &time) in centers.iter().enumerate() {
             // Distances are in milliseconds from the nuclear accent. Align
@@ -1823,30 +1822,27 @@ impl Phrase {
             }
             // A reduced final vowel can stand for both vowels of
             // -ние or -ния. Leave time for the preceding nasal.
-            if cur == b'N' && right == b'$' && self.ends.get(pi + 1) == Some(&true) {
-                tgt = tgt.max(950.0);
-            }
-            if cur == b'$' && left == b'N' && word_end {
-                tgt = tgt.max(if pi >= 2 && self.chars[pi - 2] == 'e' {
-                    if right == b'#' {
-                        2050.0
-                    } else {
-                        1300.0
-                    }
+            if !self.english[pi]
+                && cur == b'N'
+                && right == b'$'
+                && self.ends.get(pi + 1) == Some(&true)
+            {
+                tgt = if left == b'e' && pi + 2 < self.chars.len() {
+                    670.0
                 } else {
-                    950.0
-                });
+                    730.0
+                };
+            }
+            if !self.english[pi] && cur == b'$' && word_end && matches!(left, b'N' | b'V') {
+                tgt = match (right == b'#', self.lengthened[pi]) {
+                    (true, true) => 1610.0,
+                    (true, false) => 1250.0,
+                    (false, true) => 810.0,
+                    (false, false) => 575.0,
+                };
             }
             if self.chars.get(pi + 1..pi + 3) == Some(&['N', '$']) && cur == b'e' {
                 tgt = tgt.max(920.0);
-            }
-            if cur == b'N'
-                && left == b'e'
-                && right == b'$'
-                && self.ends.get(pi + 1) == Some(&true)
-                && pi + 2 < self.chars.len()
-            {
-                tgt = 670.0;
             }
             // In a stop cluster, preserve the first closure and the
             // unstressed vowel released by the second consonant.
@@ -1896,7 +1892,7 @@ impl Phrase {
                     _ => {}
                 }
             }
-            if self.question && right == b'#' && !self.english[pi] {
+            if self.question && !self.falling_question && right == b'#' && !self.english[pi] {
                 match (left, cur) {
                     (b'L', b'$') => tgt = 1830.0,
                     (b'C', b'O') => tgt = 930.0,
@@ -2178,7 +2174,92 @@ mod tests {
     }
 
     #[test]
-    fn question_rise_is_reserved_for_the_accented_syllable() {
+    fn interrogative_at_the_end_changes_the_contour_without_losing_the_question() {
+        let dict = g2p::builtin_dictionary();
+        for (text, falling) in [
+            ("Почему?", true),
+            ("А почему́ же?", true),
+            ("Вы кто?", true),
+            ("Где же?", true),
+            ("А когда?", true),
+            ("Почему сейчас?", false),
+            ("Что делать?", false),
+            ("Сколько времени?", false),
+            ("Подключить устройство?", false),
+            ("Где, же?", false),
+            ("Сколько 12?", false),
+        ] {
+            let parts = parse_phrases(text, &dict);
+            let ph = parts.last().unwrap();
+            assert!(ph.question, "{text}");
+            assert_eq!(ph.falling_question, falling, "{text}");
+            let plan = ph.pitch_plan(&vec![800.0; ph.chars.len()]);
+            assert_eq!(plan.iter().any(|p| p.rising), !falling, "{text}");
+        }
+    }
+
+    #[test]
+    fn unstressed_particles_share_the_host_accent_only_in_connected_speech() {
+        let mut dict = g2p::builtin_dictionary();
+        for (text, expected) in [
+            ("Где же?", "gDeZI"),
+            ("Что ли?", "StoL$"),
+            ("Можно ли?", "moZn@L$"),
+            ("Вы бы", "vybI"),
+            ("же", "ZE"),
+            ("бы", "by"),
+            ("ли", "Li"),
+            ("Где, же?", "ZE"),
+        ] {
+            let parts = parse_phrases(text, &dict);
+            let ph = parts.last().unwrap();
+            assert_eq!(ph.chars.iter().collect::<String>(), expected, "{text}");
+            assert_eq!(ph.stress.iter().filter(|&&s| s).count(), 1, "{text}");
+            assert_eq!(ph.ends.iter().filter(|&&s| s).count(), 1, "{text}");
+        }
+        dict.insert_phones("же", &["Z", "E"]);
+        let ph = &parse_phrases("Где же?", &dict)[0];
+        assert_eq!(ph.chars.iter().collect::<String>(), "gDeZE");
+        assert_eq!(ph.ends.iter().filter(|&&s| s).count(), 2);
+    }
+
+    #[test]
+    fn english_initial_i_respects_the_host_pause_and_custom_pronunciation() {
+        let mut dict = g2p::builtin_dictionary();
+        for (text, expected) in [
+            ("What is your name?", "vatys"),
+            ("Where is my file?", "vEris"),
+            ("Find it.", "fajntyt"),
+            ("Click it.", "kLikit"),
+            ("Get, it.", "it"),
+            ("This is", "wisis"),
+        ] {
+            let parts = parse_phrases(text, &dict);
+            let phones = parts.last().unwrap().chars.iter().collect::<String>();
+            assert!(phones.starts_with(expected), "{text}: {phones}");
+        }
+        dict.insert_phones("is", &["i", "s", "a"]);
+        let ph = &parse_phrases("What is?", &dict)[0];
+        assert!(ph.chars.ends_with(&['i', 's', 'a']));
+    }
+
+    #[test]
+    fn contracted_vowel_has_its_own_release_and_shortens_inside_a_phrase() {
+        let dict = g2p::builtin_dictionary();
+        let duration = |text| {
+            let ph = &parse_phrases(text, &dict)[0];
+            let end = ph.ends.iter().position(|&e| e).unwrap();
+            assert_eq!(ph.chars[end], '$');
+            let next = ph.chars.get(end + 1).copied().unwrap_or('#');
+            ph.duration(end, b'N', b'$', next as u8)
+        };
+        assert!(duration("изменения") > duration("времени"));
+        assert!(duration("изменения текста") < duration("изменения"));
+        assert!(duration("времени мало") < duration("изменения текста"));
+    }
+
+    #[test]
+    fn question_rise_begins_before_the_accent_and_releases_after_it() {
         let dict = g2p::builtin_dictionary();
         for text in [
             "Сохранить изменения?",
@@ -2193,7 +2274,17 @@ mod tests {
                 .rposition(|&c| selector::is_vowel_raw(c))
                 .unwrap();
             assert!(plan[peak].rising);
-            assert!(plan[peak].pitch > plan[before].pitch * 1.3, "{text}");
+            assert!(plan[before].pitch > 230.0, "{text}");
+            assert!(plan[peak].pitch > plan[before].pitch + 25.0, "{text}");
+            if let Some(after) = phrase
+                .chars
+                .iter()
+                .rposition(|&c| selector::is_vowel_raw(c))
+            {
+                if after > peak {
+                    assert!(plan[after].pitch < 220.0, "{text}");
+                }
+            }
         }
     }
 
@@ -2654,11 +2745,7 @@ fn pitch_target(
         let accent = if short { accent.min(0.58) } else { accent };
         let width = if short { 0.09 } else { 0.10 };
         let emphasis = (-0.5 * ((pos - accent) / width).powi(2)).exp();
-        let wh_word = matches!(
-            ph.chars.as_slice(),
-            ['S', 't', 'o'] | ['k', 't', 'o'] | ['k', 'a', 'k'] | ['g', 'D', 'e']
-        );
-        if wh_word {
+        if ph.falling_question {
             contour([0.87, 0.84, 0.81, 0.79, 0.77, 0.76, 0.76, 0.75], pos)
         } else if ph.english_count == ph.chars.len() {
             // English questions carry a later accent and sustain the final rise.
@@ -2770,7 +2857,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                     if tp.sym != "#" && !tp.sym.is_empty() {
                         if let Some(c) = tp.sym.chars().next() {
                             cur_chars.push(c);
-                            cur_ends.push(tp.words_after);
+                            cur_ends.push(tp.words_after && !features.attach_to_next);
                             cur_features.push(features);
                         }
                     }
@@ -2874,6 +2961,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                     pause_ms: if at_boundary { pause } else { None },
                     is_seg_end: is_last,
                     question: seg.question && is_last,
+                    falling_question: plan.falling_question && is_last,
                     exclaim: seg.exclaim && is_last,
                     seg: segment_index,
                     segment_gap_ms: seg.trailing_pause_ms,
