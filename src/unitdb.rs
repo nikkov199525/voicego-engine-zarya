@@ -54,6 +54,7 @@ pub struct UnitDb {
     rec20_off: usize,
     join_offset: Option<usize>,
     contexts: Vec<ContextCosts>,
+    pub(crate) timing: crate::timing::Timing,
     pub nrec: usize,
 }
 
@@ -423,7 +424,7 @@ impl UnitDb {
         let contexts = join_offset
             .and_then(|offset| parse_contexts(&data, offset + BANDS * MATRIX_SIZE))
             .unwrap_or_default();
-        Ok(Self {
+        let mut db = Self {
             data,
             keys_a: left.keys,
             offs_a: left.offsets,
@@ -437,8 +438,13 @@ impl UnitDb {
             rec20_off,
             join_offset,
             contexts,
+            timing: crate::timing::Timing::default(),
             nrec,
-        })
+        };
+        if db.join_offset.is_some() {
+            db.timing = crate::timing::Timing::from_pack(&db);
+        }
+        Ok(db)
     }
 
     pub(crate) fn join_tables(&self) -> Option<JoinTables<'_>> {

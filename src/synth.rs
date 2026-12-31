@@ -1022,11 +1022,27 @@ impl SynthEngine {
                         }
                     }
                     let skip = if pi == 0 { trimmed_closure } else { 0 };
-                    psola::join_segment(
+                    // Only use recorded pitch at a voiced splice. A stop
+                    // release can carry pitch labels from an adjacent vowel.
+                    let hint = |a, b| Some([u.edges(a)?.pitch[1], u.edges(b)?.pitch[0]]);
+                    let voiced = selector::is_voiced_raw(cur as char);
+                    let across = if !connected
+                        && voiced
+                        && selector::is_voiced_raw(left as char)
+                        && pi > 0
+                    {
+                        sequence
+                            .as_ref()
+                            .and_then(|path| hint(path[pi - 1].cid_r, choice.cid_l))
+                    } else {
+                        None
+                    };
+                    psola::join_with_pitch(
                         &mut phrase,
                         &sc.unit_pcm[skip..],
                         sr,
                         skip == 0 && connected,
+                        across,
                         &mut sc.join,
                     );
                     let paired = self.pack.fill_after(
@@ -1035,7 +1051,19 @@ impl SynthEngine {
                         &mut sc.unit_pcm,
                         &mut sc.unit_bytes,
                     )?;
-                    psola::join_segment(&mut phrase, &sc.unit_pcm, sr, paired, &mut sc.join);
+                    let within = if !paired && voiced && sequence.is_some() {
+                        hint(choice.cid_l, choice.cid_r)
+                    } else {
+                        None
+                    };
+                    psola::join_with_pitch(
+                        &mut phrase,
+                        &sc.unit_pcm,
+                        sr,
+                        paired,
+                        within,
+                        &mut sc.join,
+                    );
                     previous_end = unbroken_end(choice.cid_r);
                 }
             }
@@ -2170,6 +2198,44 @@ mod tests {
     }
 
     #[test]
+    fn connected_russian_respects_pauses_and_keeps_parallel_tracks_aligned() {
+        let mut dict = g2p::builtin_dictionary();
+        for (text, expected) in [
+            ("отменить действие", "^tM$NiDejstV$"),
+            ("сохранить текст", "s@xr^NiTekst"),
+            ("без сохранения", "B$s@xr^NeN$"),
+            ("конец строки", "k^Netstr^Ki"),
+            ("список команд", "sPis@k^mant"),
+            ("код доступа", "kodostJp@"),
+            ("без имени", "B$zyM$N$"),
+            ("подключить устройство", "p@tkLYQiTYstrojstv@"),
+            ("область уведомлений", "obl@CTYV$d^mLeN$j"),
+            ("следующая вкладка", "CLedJYW$fklatk@"),
+            ("с сообщением", "s^pWeN$m"),
+            ("в файл", "fajl"),
+        ] {
+            let ph = &parse_phrases(text, &dict)[0];
+            assert_eq!(ph.chars.iter().collect::<String>(), expected, "{text}");
+            for track in [&ph.stress, &ph.ends, &ph.lengthened, &ph.english] {
+                assert_eq!(track.len(), ph.chars.len());
+            }
+            assert_eq!(ph.ends.last(), Some(&true));
+        }
+        let split = parse_phrases("сохранить, текст", &dict);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].chars.last(), Some(&'T'));
+        assert_eq!(split[1].chars.first(), Some(&'T'));
+        let joined = &parse_phrases("сохранить текст", &dict)[0];
+        let pos = joined.chars.iter().position(|&c| c == 'T').unwrap();
+        assert!(joined.lengthened[pos] && joined.ends[pos - 1]);
+        dict.insert_phones("текст", &["T", "e", "k", "s", "t"]);
+        assert!(parse_phrases("сохранить текст", &dict)[0]
+            .chars
+            .windows(2)
+            .any(|s| s == ['T', 'T']));
+    }
+
+    #[test]
     fn prepositions_keep_voicing_before_sonorants() {
         let dict = g2p::builtin_dictionary();
         for (text, expected) in [
@@ -2651,7 +2717,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
         }
         let nf = frags.len();
         let segment_index = phrases.last().map_or(0, |p| p.seg + 1);
-        for (fi, (mut chars, ends, features, pause)) in frags.into_iter().enumerate() {
+        for (fi, (mut chars, mut ends, mut features, pause)) in frags.into_iter().enumerate() {
             // Apply the voicing rules before splitting long phrases.
             let mut run_start = 0;
             while run_start < chars.len() {
@@ -2678,6 +2744,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                 }
                 run_start = run_end;
             }
+            g2p::connect_words(&mut chars, &mut ends, &mut features);
             let mut start = 0;
             while start < chars.len() {
                 let limit = (start + MAX_PHRASE_PHONES).min(chars.len());

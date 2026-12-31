@@ -313,6 +313,13 @@ impl EdgeFeatures {
 }
 
 fn period_and_confidence(slice: &[i16], sr: u32) -> (f32, f32) {
+    guided_period(slice, sr, None)
+}
+
+// A short fragment may have a strong second harmonic or alternating
+// pulse amplitudes. Use its recorded edge pitch to resolve close matches.
+// Confidence still comes from the PCM, including when a label is stale.
+fn guided_period(slice: &[i16], sr: u32, pitch: Option<u8>) -> (f32, f32) {
     let n = slice.len();
     let default = sr as f32 / 205.0;
     if n < (sr as usize / 275).max(16) {
@@ -327,6 +334,11 @@ fn period_and_confidence(slice: &[i16], sr: u32) -> (f32, f32) {
     if energy < n as f32 * 64.0f32.powi(2) {
         return (default, 0.0);
     }
+    let expected = pitch
+        .map(|code| (f32::from(code) / 25.0).exp())
+        .filter(|hz| (100.0..=500.0).contains(hz))
+        .map(|hz| sr as f32 / hz)
+        .filter(|p| *p >= lag_min as f32 && *p <= lag_max as f32);
     let mut best_lag = lag_min;
     let mut best_c = -1f32;
     let mut best_score = f32::NEG_INFINITY;
@@ -345,7 +357,13 @@ fn period_and_confidence(slice: &[i16], sr: u32) -> (f32, f32) {
         let nc = if denom > 1e-6 { c / denom } else { 0.0 };
         // The second or third pitch multiple can correlate slightly better
         // on a short edge. Prefer the shortest competitive period.
-        let score = nc - 0.12 * lag as f32 / lag_max as f32;
+        let bias = if let Some(period) = expected {
+            let error = (lag as f32 / period - 1.0).abs();
+            0.17 * (error / 0.42).min(1.0)
+        } else {
+            0.12 * lag as f32 / lag_max as f32
+        };
+        let score = nc - bias;
         if score > best_score {
             best_score = score;
             best_c = nc;
@@ -516,6 +534,17 @@ fn voiced_join(
 /// Join a selected unit segment into the output buffer.
 /// `paired` means the segment continues the previous recorded unit exactly.
 pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: &mut JoinScratch) {
+    join_with_pitch(out, seg, sr, paired, None, sc)
+}
+
+pub(crate) fn join_with_pitch(
+    out: &mut Vec<i16>,
+    seg: &[i16],
+    sr: u32,
+    paired: bool,
+    pitch: Option<[u8; 2]>,
+    sc: &mut JoinScratch,
+) {
     if seg.is_empty() {
         return;
     }
@@ -526,8 +555,8 @@ pub fn join_segment(out: &mut Vec<i16>, seg: &[i16], sr: u32, paired: bool, sc: 
     let analysis = (sr.clamp(8000, 96000) as usize * 18) / 1000;
     let tail = &out[out.len().saturating_sub(analysis)..];
     let head = &seg[..seg.len().min(analysis)];
-    let (p_tail, tail_conf) = period_and_confidence(tail, sr);
-    let (p_head, head_conf) = period_and_confidence(head, sr);
+    let (p_tail, tail_conf) = guided_period(tail, sr, pitch.map(|p| p[0]));
+    let (p_head, head_conf) = guided_period(head, sr, pitch.map(|p| p[1]));
     let periodic = tail_conf > 0.55
         && head_conf > 0.55
         && p_tail.min(p_head) >= 8.0
@@ -1307,6 +1336,36 @@ mod tests {
         assert!(out.len() > 3800);
         let peak = out.iter().map(|&x| (x as i32).abs()).max().unwrap_or(0);
         assert!(peak < 20000 && peak > 8000, "peak {peak}");
+    }
+
+    #[test]
+    fn pitch_hint_resolves_ambiguous_harmonics_but_cannot_voice_silence() {
+        let sr = 22050;
+        let mut x = sine(396, 420.0, sr as f32);
+        for (s, fundamental) in x.iter_mut().zip(sine(396, 210.0, sr as f32)) {
+            *s += fundamental / 10;
+        }
+        let raw = estimate_period(&x, sr);
+        let hint = (25.0 * 210.0_f32.ln()).round() as u8;
+        let (period, confidence) = guided_period(&x, sr, Some(hint));
+        assert!(raw < 60.0);
+        assert!((period - 105.0).abs() <= 1.0 && confidence > 0.95);
+        for bad in [0, 20, 255] {
+            assert_eq!(guided_period(&x, sr, Some(bad)).0, raw);
+        }
+        assert_eq!(guided_period(&[0; 396], sr, Some(hint)).1, 0.0);
+        let mut original = x.clone();
+        let mut out = x.clone();
+        original.extend_from_slice(&x);
+        join_with_pitch(
+            &mut out,
+            &x,
+            sr,
+            true,
+            Some([hint, hint]),
+            &mut JoinScratch::default(),
+        );
+        assert_eq!(out, original);
     }
 
     #[test]
