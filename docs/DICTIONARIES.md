@@ -8,7 +8,7 @@ by key; new words are appended. Built-in files live in `dicts/`:
 | File | Purpose | Entries |
 |---|---|---:|
 | `ru_stress.tsv` | word stress lexicon | 4,039 |
-| `ru_stress_overlay.tsv` | common additions/fixes | 1,402 |
+| `ru_stress_overlay.tsv` | common additions/fixes | 1,551 |
 | `ru_homographs.tsv` | context-sensitive stress rules | 312 |
 | `ru_abbreviations.tsv` | abbreviation expansions | 69 |
 | `ru_numbers.tsv` | Russian number forms | 129 |
