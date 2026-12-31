@@ -116,6 +116,47 @@ fn indexed_forms_are_exact_and_respect_overrides() {
 }
 
 #[test]
+fn restored_yo_respects_spelling_context_and_user_entries() {
+    let dir = temp_dir("yo_index");
+    let mut d = g2p::builtin_dictionary();
+    for (plain, full) in [
+        ("учетная запись", "учётная запись"),
+        ("отчет сохранен", "отчёт сохранён"),
+        ("счетчик", "счётчик"),
+        ("приемник", "приёмник"),
+        ("еще", "ещё"),
+        ("идет загрузка", "идёт загрузка"),
+        ("отключен", "отключён"),
+    ] {
+        assert_eq!(raw_text(plain, &d), raw_text(full, &d), "{plain}");
+    }
+    assert_ne!(raw_text("все", &d), raw_text("всё", &d));
+    assert_ne!(raw_text("отче́т", &d), raw_text("отчёт", &d));
+    let old = raw_text("дверной замок", &d);
+    let path = dir.join("yo.zlex");
+    let index = g2p::builtin_dictionary().stats();
+    fs::write(&path, "broken").unwrap();
+    fs::write(dir.join("extra_stress.tsv"), "калунари\t3\n").unwrap();
+    assert!(d.merge_pack_stress(&dir).is_err());
+    assert_eq!(d.stats().stress, index.stress);
+    let rows = "все\t1\nелочка\t1\nзамок\t2\nмама\t1\n";
+    fs::write(
+        &path,
+        zarya_tts::stress_index::compile(rows.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    d.merge_pack_stress(&dir).unwrap();
+    assert_eq!(raw_text("елочка", &d), raw_text("ёлочка", &d));
+    assert_eq!(raw_text("мама", &d), "#mam@#");
+    assert_eq!(raw_text("дверной замок", &d), old);
+    assert_ne!(raw_text("все", &d), raw_text("всё", &d));
+    d.load_str("отчет\t2\nелочка\t1").unwrap();
+    assert_eq!(raw_text("отчет", &d), raw_text("отче́т", &d));
+    assert_eq!(raw_text("елочка", &d), raw_text("е́лочка", &d));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn stress_override_changes_raw_phone() {
     let mut dict = g2p::builtin_dictionary();
     assert_eq!(raw_text("мама", &dict), "#mam@#");

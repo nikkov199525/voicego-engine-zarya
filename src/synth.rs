@@ -1377,6 +1377,7 @@ struct Phrase {
     chars: Vec<char>,
     ends: Vec<bool>,
     stress: Vec<bool>,
+    lengthened: Vec<bool>,
     pause_ms: Option<u32>,
     is_seg_end: bool,
     question: bool,
@@ -1594,6 +1595,8 @@ impl Phrase {
             let final_word = self.is_seg_end && i >= last_word_start;
             out.push(crate::path_selection::Prosody {
                 pitch: height,
+                syllable: None,
+                lengthened: self.lengthened[i],
                 stressed: self.stress[i],
                 final_word,
                 final_syllable: final_word && last_vowel.is_some_and(|v| i >= v),
@@ -1606,6 +1609,13 @@ impl Phrase {
                 last: self.ends[i],
             });
         }
+        crate::path_selection::label_syllables(
+            &self.chars,
+            &self.english,
+            &mut out,
+            self.left_context == '#',
+            self.is_seg_end || self.pause_ms.is_some(),
+        );
         out
     }
 
@@ -1872,6 +1882,15 @@ impl Phrase {
             if pi == 0 && self.long_onset {
                 tgt = tgt.max(1900.0);
             }
+        }
+        // One phone may represent two underlying letters. Ask for a
+        // slightly longer unit without duplicating a burst or a vowel.
+        if self.lengthened[pi] && !(pi == 0 && self.long_onset) {
+            tgt *= if selector::is_vowel_raw(cur as char) {
+                1.12
+            } else {
+                1.18
+            };
         }
         if !selector::is_vowel_raw(cur as char) && (cur == left || cur == right) {
             tgt *= 0.68;
@@ -2155,6 +2174,63 @@ mod tests {
         let i = solo.chars.len() - 1;
         assert!(joined.duration(0, b'#', b'v', b'I') >= 850.0);
         assert!(solo.duration(i, b'N', b'$', b'#') > joined.duration(i, b'N', b'$', b'k'));
+    }
+
+    #[test]
+    fn key_names_join_russian_words_without_changing_isolated_letters() {
+        let dict = g2p::builtin_dictionary();
+        for (text, expected) in [
+            ("F12", "EvdV$nac@T"),
+            ("Shift+F10", "SyftpLUsEvDeC$T"),
+            ("F", "Ef"),
+            ("Ctrl+O", "ElpLUsoJ"),
+            ("Ctrl+W", "ElpLUzdabljU"),
+            ("Ctrl+Q", "ElpLUskjU"),
+            ("Ctrl+U", "ElpLUsjU"),
+        ] {
+            let phrases = parse_phrases(text, &dict);
+            assert_eq!(
+                phrases.last().unwrap().chars.iter().collect::<String>(),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_vowels_and_geminates_keep_their_length_feature() {
+        let dict = g2p::builtin_dictionary();
+        for (text, expected) in [
+            ("Выполнение команды", "$"),
+            ("Время", ""),
+            ("Сохранить изменения?", "$"),
+            ("Программа", "m"),
+            ("Кнопка", ""),
+            ("Здравствуйте", ""),
+            ("Задание выполнено", "$"),
+        ] {
+            let phrase = &parse_phrases(text, &dict)[0];
+            let plan = phrase.pitch_plan(&vec![770.0; phrase.chars.len()]);
+            let marked: String = phrase
+                .chars
+                .iter()
+                .zip(plan)
+                .filter_map(|(&c, p)| p.lengthened.then_some(c))
+                .collect();
+            assert_eq!(marked, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_final_syllable_before_a_comma_keeps_a_continuing_tone() {
+        let dict = g2p::builtin_dictionary();
+        let phrases = parse_phrases("Выберите устройство, выберите устройство.", &dict);
+        let last = |ph: &Phrase| {
+            let plan = ph.pitch_plan(&vec![700.0; ph.chars.len()]);
+            plan.last().unwrap().pitch
+        };
+        assert_eq!(phrases.len(), 2);
+        assert!(last(&phrases[0]) > last(&phrases[1]));
     }
 
     #[test]
@@ -2554,7 +2630,15 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                     &ends[run_start..run_end],
                     language,
                 );
-                if !language && run_end < chars.len() && features[run_end].spelled.is_some() {
+                // Letter names participate in Russian voicing on both
+                // sides of a language boundary, as in "F12" and "плюс B".
+                if run_end < chars.len()
+                    && if language {
+                        features[run_end - 1].spelled.is_some()
+                    } else {
+                        features[run_end].spelled.is_some()
+                    }
+                {
                     let next = chars[run_end];
                     g2p::voice_before_initial(&mut chars[run_start..run_end], next);
                 }
@@ -2605,6 +2689,7 @@ fn parse_phrases(text: &str, dict: &Dictionary) -> Vec<Phrase> {
                     chars: chars[start..end].to_vec(),
                     ends: ends[start..end].to_vec(),
                     stress: features[start..end].iter().map(|f| f.stressed).collect(),
+                    lengthened: features[start..end].iter().map(|f| f.lengthened).collect(),
                     pause_ms: if at_boundary { pause } else { None },
                     is_seg_end: is_last,
                     question: seg.question && is_last,

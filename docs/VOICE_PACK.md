@@ -113,6 +113,10 @@ Invalid or missing context tables fall back to direct comparisons.
 For connected speech with an extended index the engine scores both halves
 of each phone in a bounded search across a phrase. It uses duration, pitch,
 stress and neighbour features from `rec10` along with the spectral costs.
+For Russian words it also scores the phone's position in the syllable,
+the syllable's position in the phrase and the accent of the whole syllable.
+A length flag helps select a single sustained fragment for a merged pair of
+sounds. A pause and a sentence ending have separate pitch targets.
 Before dropping a candidate, the selector also checks for continuations
 of the previous recording. Adjacent units from one uninterrupted recording
 share one PCM boundary even if the labels differ by up to three 0.1 ms
