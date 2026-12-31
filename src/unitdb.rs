@@ -18,6 +18,28 @@ pub struct Rec {
     pub rec10: [u8; 10],
 }
 
+impl Rec {
+    pub(crate) fn unbroken_end(self) -> Option<u32> {
+        (self.flag == 0 && self.dur > 0).then(|| self.start + self.dur)
+    }
+
+    /// Neighbouring timestamps are quantized independently. Use a single
+    /// cut even if rounding puts the two labels up to 0.3 ms apart.
+    pub(crate) fn follows(self, end: Option<u32>) -> bool {
+        end.is_some_and(|t| {
+            self.start.abs_diff(t) <= 3 && self.start + self.dur > t && self.dur > 0
+        })
+    }
+
+    pub(crate) fn next_starts(self) -> impl Iterator<Item = u32> {
+        self.unbroken_end().into_iter().flat_map(|t| {
+            [0, -1, 1, -2, 2, -3, 3]
+                .into_iter()
+                .filter_map(move |delta| t.checked_add_signed(delta))
+        })
+    }
+}
+
 pub struct UnitDb {
     data: Vec<u8>,
     keys_a: Vec<u32>,
