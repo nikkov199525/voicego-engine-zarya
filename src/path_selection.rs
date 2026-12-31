@@ -184,8 +184,205 @@ fn transition(tables: &JoinTables<'_>, left: &State, right: &State, both_voiced:
     0.21 + scale * (pitch + spectral * distance.min(230.0))
 }
 
+/// Position labels used by the acoustic index. These describe the
+/// recording and never insert a pause or a new sound into the text.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Syllable {
+    pub accented: bool,
+    position: u8,
+    word: u8,
+    phone: u8,
+    accent: u8,
+}
+
+// Assign a single intervocalic consonant to the following vowel. Allow
+// common onset clusters, but keep a sonorant, the first of two stops,
+// or the closing part of a geminate with the preceding syllable.
+fn onset(phones: &[char], previous: usize, vowel: usize) -> usize {
+    let mut start = vowel;
+    if start > previous + 1 {
+        start -= 1;
+    }
+    while start > previous + 1 {
+        let c = phones[start - 1].to_ascii_lowercase();
+        let next = phones[start].to_ascii_lowercase();
+        if c == next {
+            break;
+        }
+        let cluster = match c {
+            's' | 'w' | 'z' | 'f' | 'v' | 'x' => true,
+            'k' | 'g' | 'p' | 'b' => matches!(next, 'r' | 'l' | 'n' | 'j'),
+            't' | 'd' => matches!(next, 'r' | 'v' | 'j'),
+            'm' | 'n' => next == 'j',
+            _ => false,
+        };
+        if !cluster {
+            break;
+        }
+        start -= 1;
+    }
+    start
+}
+
+/// Keep the accent of a vowel on its consonants during selection. The pitch
+/// plan itself stays attached to the vowel. Never cross a word boundary.
+pub(crate) fn label_syllables(
+    phones: &[char],
+    english: &[bool],
+    plan: &mut [Prosody],
+    starts: bool,
+    ends: bool,
+) {
+    let n = phones.len();
+    let mut begin = 0;
+    let mut first_accent = true;
+    let mut syllables = Vec::new();
+    for end in 1..=n {
+        if end != n && !plan[end - 1].last {
+            continue;
+        }
+        if english[begin..end].contains(&true) {
+            first_accent &= !plan[begin..end].iter().any(|p| p.stressed);
+            begin = end;
+            continue;
+        }
+        let initial_word = begin == 0 && starts;
+        let terminal = end == n && ends;
+        let final_word = terminal && plan[end - 1].final_word;
+        let word = if final_word {
+            4
+        } else if terminal {
+            2
+        } else if initial_word {
+            3
+        } else {
+            1
+        };
+        syllables.clear();
+        let mut previous = None;
+        for i in begin..end {
+            if is_vowel_raw(phones[i]) {
+                let left = previous.map_or(begin, |v| onset(phones, v, i));
+                syllables.push((left, i));
+                previous = Some(i);
+            }
+        }
+        for (k, &(left, nucleus)) in syllables.iter().enumerate() {
+            let right = syllables.get(k + 1).map_or(end, |p| p.0);
+            let first = left == begin;
+            let last = right == end;
+            let position = match (initial_word && first, terminal && last) {
+                (true, true) => 2,
+                (true, false) => 0,
+                (false, true) => {
+                    if final_word {
+                        3
+                    } else {
+                        1
+                    }
+                }
+                _ if last => 6,
+                _ if first => 4,
+                _ => 5,
+            };
+            let accented = plan[nucleus].stressed;
+            let accent = if !accented {
+                0
+            } else if final_word {
+                6
+            } else if terminal {
+                5
+            } else if first_accent {
+                3
+            } else {
+                2
+            };
+            first_accent &= !accented;
+            // The nucleus and its voiced neighbours share a pitch target.
+            // A continuation before a pause stays above a sentence ending.
+            // Blend with the phrase curve to retain a gradual rise and fall.
+            let tone = plan[nucleus];
+            let previous_accent = k > 0 && plan[syllables[k - 1].1].stressed;
+            let anchor = if final_word && tone.rising {
+                if accented {
+                    290.0
+                } else if last {
+                    205.0
+                } else if k + 2 == syllables.len() {
+                    255.0
+                } else {
+                    275.0
+                }
+            } else if final_word {
+                if first && initial_word && accented {
+                    205.0
+                } else if last {
+                    165.0
+                } else if accented {
+                    180.0
+                } else {
+                    202.0
+                }
+            } else if terminal {
+                if accented {
+                    235.0
+                } else {
+                    215.0
+                }
+            } else if accent == 3 {
+                248.0
+            } else {
+                218.0
+            };
+            for (j, p) in plan[left..right].iter_mut().enumerate() {
+                if !(initial_word && final_word && syllables.len() <= 2 && !tone.rising) {
+                    let after_peak = tone.rising
+                        && !accented
+                        && j == 0
+                        && k > 0
+                        && matches!(
+                            phones[left],
+                            'r' | 'R' | 'l' | 'L' | 'm' | 'M' | 'n' | 'N' | 'j'
+                        )
+                        && left == syllables[k - 1].1 + 1
+                        && previous_accent;
+                    let blend = if after_peak {
+                        0.18
+                    } else if tone.rising && accented {
+                        0.38
+                    } else {
+                        0.6
+                    };
+                    p.pitch += (anchor - p.pitch) * blend;
+                }
+                let phone = if p.initial {
+                    0
+                } else if p.last {
+                    4
+                } else if j == 0 {
+                    1
+                } else if left + j + 1 == right {
+                    3
+                } else {
+                    2
+                };
+                p.syllable = Some(Syllable {
+                    accented,
+                    position,
+                    word,
+                    phone,
+                    accent,
+                });
+            }
+        }
+        begin = end;
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Prosody {
+    pub syllable: Option<Syllable>,
+    pub lengthened: bool,
     pub pitch: f32,
     pub stressed: bool,
     pub final_word: bool,
@@ -199,14 +396,50 @@ impl Prosody {
     fn cost(self, features: &[u8; 10], vowel: bool) -> f32 {
         let position = features[8] & 7;
         let accent = features[9] & 7;
-        let final_word = features[9] >> 3 == 4;
+        let word = (features[9] >> 3) & 7;
+        let final_word = word == 4;
         let rising = features[2] == 1;
-        let mut cost = 0.0;
+        // Preserve the long realization of collapsed geminates and
+        // adjacent weak vowel pairs without changing the phone sequence.
+        let mut cost = if self.lengthened == (features[0] == 1) {
+            0.0
+        } else if self.lengthened {
+            0.18
+        } else {
+            0.045
+        };
         if (position == 0) != self.initial || (position == 4) != self.last {
             cost += 0.045;
         }
         if final_word != self.final_word {
             cost += if vowel { 0.12 } else { 0.045 };
+        }
+        if let Some(syllable) = self.syllable {
+            // The low three bits locate the phone, the next three locate
+            // the syllable, and the high bits carry its prominence.
+            let place = (features[8] >> 3) & 7;
+            let strong = features[8] >> 6 == 3;
+            if place != syllable.position {
+                cost += if vowel { 0.055 } else { 0.035 };
+            }
+            if position != syllable.phone && !self.initial && !self.last {
+                cost += 0.035;
+            }
+            if word != syllable.word && final_word == self.final_word {
+                cost += 0.035;
+            }
+            if !vowel && syllable.accented != (accent != 0) {
+                cost += 0.095;
+            }
+            if syllable.accented && !strong && accent != 0 {
+                cost += 0.06;
+            }
+            if syllable.accented && strong && accent != syllable.accent && !self.final_word {
+                cost += 0.045;
+            }
+            if !vowel && self.rising != rising && self.final_word {
+                cost += 0.045;
+            }
         }
         if vowel {
             if self.stressed != (accent != 0) {
@@ -244,8 +477,14 @@ impl Target {
         };
         let duration_error = ((f[1] as f32 - self.duration) / 50.0).abs();
         let pitch_error = if self.voiced && f[5] != 0 {
-            let weight = if self.prosody.final_word && self.prosody.stressed {
+            let weight = if self.prosody.rising {
+                // Question recordings span a wider range. Keep more of
+                // them in contention until both joins have been evaluated.
+                0.070
+            } else if self.prosody.final_word && self.prosody.stressed {
                 0.103
+            } else if self.prosody.syllable.is_some_and(|s| s.word == 2) {
+                0.066
             } else {
                 0.079
             };
@@ -463,6 +702,71 @@ pub(crate) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_tracks_russian_syllables_and_word_breaks() {
+        for (text, accent, expected) in [
+            ("knopk@", 2, "++++--"),
+            ("vIp^lNeN$", 6, "-----++--"),
+            ("C$ntIzat@r@", 6, "-----++----"),
+            ("zdrastvJjT$", 3, "++++-------"),
+            ("s^xr^NiT", 6, "-----+++"),
+        ] {
+            let phones: Vec<_> = text.chars().collect();
+            let n = phones.len();
+            let mut plan = vec![
+                Prosody {
+                    final_word: true,
+                    ..Default::default()
+                };
+                n
+            ];
+            plan[accent].stressed = true;
+            plan[0].initial = true;
+            plan[n - 1].last = true;
+            label_syllables(&phones, &vec![false; n], &mut plan, true, true);
+            let labels: String = plan
+                .iter()
+                .map(|p| {
+                    if p.syllable.unwrap().accented {
+                        '+'
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            assert_eq!(labels, expected, "{text}");
+            assert_eq!(plan[accent].syllable.unwrap().accent, 6);
+            assert_eq!(plan.iter().filter(|p| p.stressed).count(), 1);
+        }
+        let mut plan = vec![Prosody::default(); 5];
+        plan[0].stressed = true;
+        plan[1].last = true;
+        plan[2].initial = true;
+        plan[3].stressed = true;
+        plan[4].last = true;
+        label_syllables(
+            &['o', 'n', 't', 'u', 't'],
+            &[false; 5],
+            &mut plan,
+            true,
+            true,
+        );
+        assert_eq!(plan[1].syllable.unwrap().accent, 3);
+        assert_eq!(plan[2].syllable.unwrap().accent, 5);
+        assert_eq!(plan[2].syllable.unwrap().position, 1);
+        let mut mixed = vec![Prosody::default(); 4];
+        mixed[1].last = true;
+        label_syllables(
+            &['R', 'i', 'p', 'a'],
+            &[true, true, false, false],
+            &mut mixed,
+            true,
+            true,
+        );
+        assert!(mixed[0].syllable.is_none() && mixed[1].syllable.is_none());
+        assert!(mixed[2].syllable.is_some());
+    }
 
     #[test]
     fn consecutive_units_must_share_an_unbroken_recording() {

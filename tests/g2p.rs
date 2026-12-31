@@ -111,6 +111,12 @@ fn fricatives_and_unmarked_yo_are_limited_to_their_lexical_forms() {
 #[test]
 fn english_accessibility_terms_have_explicit_readings() {
     assert_eq!(raw_one("Braille"), "#brEjl#");
+    assert_eq!(raw_one("Cloud"), "#klaJt#");
+    assert_eq!(raw_one("Refresh"), "#R$frES#");
+    assert_eq!(raw_one("Python 3"), raw_one("Python три"));
+    assert_eq!(raw_one("R"), "#ar#");
+    assert_eq!(raw_one("RTR"), "#or#|#Ti#|#or#");
+    assert_eq!(raw_one("Ctrl+S"), "#Ci#|#Ti#|#Hr#|#ElpLUsEs#");
     assert_eq!(raw_one("Expanded"), "#$kspEnD$t#");
     assert_eq!(raw_one("Context"), "#kontEkst#");
     assert_eq!(raw_one("Braille 3"), raw_one("Braille три"));

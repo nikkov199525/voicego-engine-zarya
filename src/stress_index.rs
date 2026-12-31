@@ -127,9 +127,12 @@ fn entry(data: &[u8], pos: usize) -> u32 {
 
 impl Index {
     pub fn load(pack: &Path) -> Result<Option<Self>, String> {
-        let path = pack.join("stress.zlex");
+        Self::load_file(&pack.join("stress.zlex"))
+    }
+
+    pub fn load_file(path: &Path) -> Result<Option<Self>, String> {
         let err = |e| format!("{}: {e}", path.display());
-        let file = match std::fs::File::open(&path) {
+        let file = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(err(e)),
