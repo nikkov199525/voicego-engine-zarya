@@ -294,6 +294,21 @@ impl VoicePack {
         self.fill_range(rec.start, rec.start + rec.dur, pcm, bytes)
     }
 
+    // Read through a rounded boundary exactly once. Starting at the
+    // unit's own label would drop or repeat up to seven samples at 22 kHz.
+    fn fill_after(
+        &self,
+        cid: u32,
+        previous_end: Option<u32>,
+        pcm: &mut Vec<i16>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<bool, SynthError> {
+        let rec = self.unitdb.rec(cid);
+        let cut = previous_end.filter(|_| rec.follows(previous_end));
+        self.fill_range(cut.unwrap_or(rec.start), rec.start + rec.dur, pcm, bytes)?;
+        Ok(cut.is_some())
+    }
+
     fn sample_at(&self, tick: u32) -> u64 {
         (u64::from(tick) * u64::from(self.sample_rate) + 5000) / 10000
     }
@@ -750,10 +765,7 @@ impl SynthEngine {
         let mut phrase = std::mem::take(&mut sc.group);
         phrase.clear();
         let mut spans: Vec<PhoneSpan> = Vec::with_capacity(ph.chars.len());
-        let unbroken_end = |id| {
-            let rec = u.rec(id);
-            (rec.flag == 0).then_some(rec.start + rec.dur)
-        };
+        let unbroken_end = |id| u.rec(id).unbroken_end();
         let guard = boundary_guard(sr);
         let mut previous_end = None;
         if emit_lead {
@@ -897,16 +909,13 @@ impl SynthEngine {
                     &sc.right_ids
                 };
                 if let Some(&cid) = cands.first() {
-                    self.pack
-                        .fill_unit(cid, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
-                    let start = u.rec_start(cid);
-                    psola::join_segment(
-                        &mut phrase,
-                        &sc.unit_pcm,
-                        sr,
-                        previous_end == Some(start),
-                        &mut sc.join,
-                    );
+                    let connected = self.pack.fill_after(
+                        cid,
+                        previous_end,
+                        &mut sc.unit_pcm,
+                        &mut sc.unit_bytes,
+                    )?;
+                    psola::join_segment(&mut phrase, &sc.unit_pcm, sr, connected, &mut sc.join);
                     previous_end = unbroken_end(cid);
                 } else if cur == b'?' {
                     // Some older voice packs omit the optional vowel-onset
@@ -960,7 +969,7 @@ impl SynthEngine {
                         if held_sound {
                             cost += sustained_level_cost(&sc.unit_pcm);
                         }
-                        if voiced_join && previous_end != Some(u.rec_start(choice.cid_l)) {
+                        if voiced_join && !u.rec(choice.cid_l).follows(previous_end) {
                             let head = psola::EdgeFeatures::from_pcm(&sc.unit_pcm, sr, true);
                             cost += 0.10 * tail.distance(head);
                         }
@@ -988,9 +997,12 @@ impl SynthEngine {
                     selected.map(|(_, choice)| choice)
                 };
                 if let Some(choice) = selected {
-                    self.pack
-                        .fill_unit(choice.cid_l, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
-                    let start = u.rec_start(choice.cid_l);
+                    let connected = self.pack.fill_after(
+                        choice.cid_l,
+                        previous_end,
+                        &mut sc.unit_pcm,
+                        &mut sc.unit_bytes,
+                    )?;
                     // Some initial stops have only one available left half.
                     // Trim excess quiet closure but keep the release intact.
                     if pi == 0
@@ -1014,12 +1026,16 @@ impl SynthEngine {
                         &mut phrase,
                         &sc.unit_pcm[skip..],
                         sr,
-                        skip == 0 && previous_end == Some(start),
+                        skip == 0 && connected,
                         &mut sc.join,
                     );
-                    self.pack
-                        .fill_unit(choice.cid_r, &mut sc.unit_pcm, &mut sc.unit_bytes)?;
-                    psola::join_segment(&mut phrase, &sc.unit_pcm, sr, choice.paired, &mut sc.join);
+                    let paired = self.pack.fill_after(
+                        choice.cid_r,
+                        unbroken_end(choice.cid_l),
+                        &mut sc.unit_pcm,
+                        &mut sc.unit_bytes,
+                    )?;
+                    psola::join_segment(&mut phrase, &sc.unit_pcm, sr, paired, &mut sc.join);
                     previous_end = unbroken_end(choice.cid_r);
                 }
             }
@@ -2048,6 +2064,35 @@ fn phrase_seed(ph: &Phrase) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rounded_cut_reads_the_original_pcm_once() {
+        let Some(dir) = std::env::var_os("ZARYA_TEST_PACK") else {
+            return;
+        };
+        let engine = SynthEngine::open(Path::new(&dir)).unwrap();
+        let pack = &engine.pack;
+        let unit = (0..pack.unitdb.nrec as u32)
+            .map(|id| pack.unitdb.rec(id))
+            .find(|r| r.start > 100 && r.dur > 100)
+            .unwrap();
+        let mut expected = Vec::new();
+        let mut bytes = Vec::new();
+        let start = unit.start - 100;
+        pack.fill_range(start, unit.start + unit.dur, &mut expected, &mut bytes)
+            .unwrap();
+        for offset in -3..=3 {
+            let cut = unit.start.checked_add_signed(offset).unwrap();
+            let mut audio = Vec::new();
+            let mut next = Vec::new();
+            pack.fill_range(start, cut, &mut audio, &mut bytes).unwrap();
+            assert!(pack
+                .fill_after(unit.cid, Some(cut), &mut next, &mut bytes)
+                .unwrap());
+            audio.extend(next);
+            assert_eq!(audio, expected);
+        }
+    }
 
     #[test]
     fn russian_cluster_links_to_a_voiced_letter_only_without_a_break() {

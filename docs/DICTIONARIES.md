@@ -8,13 +8,13 @@ by key; new words are appended. Built-in files live in `dicts/`:
 | File | Purpose | Entries |
 |---|---|---:|
 | `ru_stress.tsv` | word stress lexicon | 4,039 |
-| `ru_stress_overlay.tsv` | common additions/fixes | 1,172 |
-| `ru_homographs.tsv` | context-sensitive stress rules | 261 |
+| `ru_stress_overlay.tsv` | common additions/fixes | 1,282 |
+| `ru_homographs.tsv` | context-sensitive stress rules | 270 |
 | `ru_abbreviations.tsv` | abbreviation expansions | 69 |
 | `ru_numbers.tsv` | Russian number forms | 129 |
-| `ru_pronunciation.tsv` | whole-word raw-phone exceptions | 56 |
-| `en_pronunciation.tsv` | English raw-phone pronunciation exceptions | 714 |
-| `en_stress.tsv` | primary accents in English phone sequences | 220 |
+| `ru_pronunciation.tsv` | whole-word raw-phone exceptions | 62 |
+| `en_pronunciation.tsv` | English raw-phone pronunciation exceptions | 760 |
+| `en_stress.tsv` | primary accents in English phone sequences | 229 |
 
 ## Optional stress hints in a voice pack
 
@@ -26,8 +26,33 @@ entries fail the load with a line number. No partial changes are applied.
 The engine and `--dump-plan --pack PATH` load these hints automatically.
 Existing words, abbreviations, homographs and words with ё are protected.
 Explicit accents and user dictionaries take precedence. Hints apply only to
-the listed forms and do not retrain the suffix model. Without the file the
-engine uses its regular dictionaries and fallback rules.
+the listed forms and do not retrain the suffix model.
+
+### Large word lists
+
+The optional `stress.zlex` in the same directory stores exact forms in a
+compact acyclic graph. Each entry is a lowercase Russian word from а to я
+without ё, followed by a tab and its 1-based stress ordinal. Prepare a
+strictly sorted UTF-8 TSV with unique words in Unicode code point order.
+Run the following command with a new output file.
+
+```sh
+cargo run --release --example pack_stress -- sorted.tsv stress.zlex
+```
+
+Copy the result into the voice directory. Keep source lists and compiled
+indexes with your external pack. The index is shared across dictionary
+clones. Existing dictionary readings, explicit stress and `extra_stress.tsv`
+all take precedence. Without either optional file, synthesis falls back to
+the regular dictionaries and rules. Both files are checked before merging.
+
+The binary format starts with `ZARYAS01` and a little-endian u32 count of
+the remaining 32-bit words. Each node starts with a word containing its
+1-based ordinal in the low byte (zero for a nonterminal) and the edge count
+above it. The next words encode sorted edges, with a five-bit letter number
+(а = 0) below a child node's word offset relative to the first node.
+Children precede parents and the last node is the root. The file size limit
+is 64 MiB.
 
 ## Formats
 
