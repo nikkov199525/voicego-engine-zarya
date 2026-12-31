@@ -267,6 +267,7 @@ pub(crate) fn label_syllables(
                 previous = Some(i);
             }
         }
+        let last_accent = syllables.iter().rposition(|&(_, v)| plan[v].stressed);
         for (k, &(left, nucleus)) in syllables.iter().enumerate() {
             let right = syllables.get(k + 1).map_or(end, |p| p.0);
             let first = left == begin;
@@ -305,9 +306,13 @@ pub(crate) fn label_syllables(
             let previous_accent = k > 0 && plan[syllables[k - 1].1].stressed;
             let anchor = if final_word && tone.rising {
                 if accented {
-                    290.0
+                    322.0
+                } else if last_accent.is_some_and(|peak| k < peak) {
+                    // Reserve the high target for the stressed syllable.
+                    // A high pretonic vowel masks the question rise.
+                    212.0
                 } else if last {
-                    205.0
+                    185.0
                 } else if k + 2 == syllables.len() {
                     255.0
                 } else {
