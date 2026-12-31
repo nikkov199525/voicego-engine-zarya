@@ -16,6 +16,7 @@ pub mod simd;
 pub mod stress_index;
 pub mod style;
 pub mod synth;
+mod timing;
 pub mod unitdb;
 
 pub use style::StyleConfig;

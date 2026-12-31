@@ -48,6 +48,7 @@ pub(crate) fn is_voiced_raw(c: char) -> bool {
                 | 'w'
                 | 'Z'
                 | 'q'
+                | 'h'
                 | 'm'
                 | 'M'
                 | 'n'
