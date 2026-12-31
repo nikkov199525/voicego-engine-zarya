@@ -78,6 +78,24 @@ fn inflected_forms_keep_their_vowels_and_stress() {
 }
 
 #[test]
+fn interface_forms_retain_the_stressed_vowel_without_pack_hints() {
+    for (word, marked) in [
+        ("питанию", "пита́нию"),
+        ("местоположении", "местоположе́нии"),
+        ("подключением", "подключе́нием"),
+        ("воспроизведению", "воспроизведе́нию"),
+        ("уведомлениями", "уведомле́ниями"),
+        ("уведомьте", "уве́домьте"),
+        ("копированием", "копи́рованием"),
+        ("форматирования", "формати́рования"),
+        ("переименованию", "переименова́нию"),
+        ("разрешено", "разрешено́"),
+    ] {
+        assert_eq!(raw_one(word), raw_one(marked), "{word}");
+    }
+}
+
+#[test]
 fn interface_labels_and_line_navigation() {
     for (text, accented) in [
         ("конец строки", "конец строки́"),

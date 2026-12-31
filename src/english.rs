@@ -1,6 +1,31 @@
 //! English pronunciation approximated with the Russian voice's phone inventory.
 //! Dictionary entries take priority over these productive spelling rules.
 
+// A few frequent English hosts keep a hard final consonant even
+// before the initial vowel of is/it. This is lexical: "what is"
+// and "where is" have different links in the Russian phone set.
+pub(crate) fn retract_initial_i(previous: &str, word: &str) -> bool {
+    matches!(word, "is" | "it")
+        && matches!(
+            previous.to_ascii_lowercase().as_str(),
+            "what"
+                | "that"
+                | "it"
+                | "is"
+                | "get"
+                | "find"
+                | "help"
+                | "text"
+                | "test"
+                | "run"
+                | "stop"
+                | "top"
+                | "read"
+                | "save"
+                | "move"
+        )
+}
+
 pub fn letter_name(c: char) -> &'static str {
     match c.to_ascii_lowercase() {
         'a' => "Ej",
