@@ -62,16 +62,19 @@ final class Catalog {
             metadata.add("meta.tsv");
             metadata.add("unitdb.dat");
             String[] files = assets.list("voices/" + id);
-            String extra = "extra_stress.tsv";
-            if (files != null && java.util.Arrays.asList(files).contains(extra)) {
-                metadata.add(extra);
-            } else {
-                File stale = new File(dir, extra);
-                if (stale.exists() && !stale.delete()) throw new IOException("Cannot refresh stress hints");
+            List<String> dictionaries = java.util.Arrays.asList("extra_stress.tsv", "stress.zlex");
+            for (String extra : dictionaries) {
+                if (files != null && java.util.Arrays.asList(files).contains(extra)) {
+                    metadata.add(extra);
+                } else {
+                    File stale = new File(dir, extra);
+                    if (stale.exists() && !stale.delete()) throw new IOException("Cannot refresh stress hints");
+                }
             }
             for (String file : metadata) {
                 File dest = new File(dir, file);
-                if (dest.isFile() && !file.equals(extra)) continue;
+                boolean refresh = dictionaries.contains(file);
+                if (dest.isFile() && !refresh) continue;
                 File staging = File.createTempFile("metadata", ".part", dir);
                 try {
                     try (InputStream input = assets.open(path + file);
@@ -80,7 +83,7 @@ final class Catalog {
                         int n;
                         while ((n = input.read(buffer)) != -1) output.write(buffer, 0, n);
                     }
-                    if (!staging.renameTo(dest) && (file.equals(extra) || !dest.isFile()))
+                    if (!staging.renameTo(dest) && (refresh || !dest.isFile()))
                         throw new IOException("Metadata unavailable");
                 } finally {
                     staging.delete();
