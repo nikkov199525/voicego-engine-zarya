@@ -2109,6 +2109,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connected_releases_keep_the_recorded_transition_in_sonya() {
+        let Some(dir) = std::env::var_os("ZARYA_TEST_PACK").map(std::path::PathBuf::from) else {
+            return;
+        };
+        if dir.file_name().and_then(|n| n.to_str()) != Some("sonya") {
+            return;
+        }
+        let engine = SynthEngine::open(&dir).unwrap();
+        let db = &engine.pack.unitdb;
+        let dict = g2p::builtin_dictionary();
+        let path = |text| {
+            let ph = &parse_phrases(text, &dict)[0];
+            let mut raw = vec![b'#'];
+            raw.extend(ph.chars.iter().map(|&c| c as u8));
+            raw.push(b'#');
+            let times: Vec<_> = raw
+                .windows(3)
+                .enumerate()
+                .map(|(i, tri)| ph.duration(i, tri[0], tri[1], tri[2]))
+                .collect();
+            let plan = ph.pitch_plan(&times);
+            crate::path_selection::select(db, &raw, &times, &plan, None).unwrap()
+        };
+        let linked = |a, b| db.rec(b).follows(db.rec(a).unbroken_end());
+        for text in [
+            "До свидания.",
+            "Начало задания.",
+            "Выполнение.",
+            "Сохранить изменения.",
+            "Открыть меню?",
+            "Я позвоню?",
+        ] {
+            let units = path(text);
+            let end = units.len() - 1;
+            assert!(units[end].paired, "{text}");
+            assert!(linked(units[end - 1].cid_r, units[end].cid_l), "{text}");
+        }
+        let intro = path("До свидания.");
+        assert!(linked(intro[0].cid_r, intro[1].cid_l));
+        assert!(intro[1].paired);
+        assert!(linked(intro[1].cid_r, intro[2].cid_l));
+        let contour = |text| {
+            let units = path(text);
+            let last = units.last().unwrap();
+            let onset = db.rec(last.cid_l).rec10[5];
+            let release = db.rec(last.cid_r).rec10[5];
+            release.cmp(&onset)
+        };
+        assert!(contour("Открыть меню?").is_le());
+        assert!(contour("Я позвоню?").is_gt());
+    }
+
+    #[test]
     fn a_rounded_cut_reads_the_original_pcm_once() {
         let Some(dir) = std::env::var_os("ZARYA_TEST_PACK") else {
             return;
