@@ -1414,6 +1414,29 @@ fn is_month(w: &str) -> bool {
     )
 }
 
+// Limit agreement to unambiguous noun endings and common labels.
+// A bare final -о also occurs in prepositions, e.g. «от 1 до 5».
+fn neuter_count(word: &str) -> bool {
+    word.ends_with("ние")
+        || word.ends_with("тие")
+        || word.ends_with("вие")
+        || matches!(
+            word,
+            "слово"
+                | "окно"
+                | "письмо"
+                | "число"
+                | "место"
+                | "поле"
+                | "имя"
+                | "меню"
+                | "устройство"
+                | "свойство"
+                | "видео"
+                | "фото"
+        )
+}
+
 fn ends_feminine_noun(next: Option<&str>, value: u64) -> bool {
     let Some(w) = next else {
         return false;
@@ -4001,7 +4024,9 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
             }
             start = end.max(start + 1);
         }
+        let mut cardinal_tail = None;
         for idx in 0..ntok {
+            let previous_cardinal: Option<String> = cardinal_tail.take();
             let kind = tokens[idx].kind.clone();
             let pause = tokens[idx].pause_after;
             let prev_surface = if idx > 0 {
@@ -4133,8 +4158,21 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     } else {
                         None
                     };
-                    let fem = ends_feminine_noun(next_word.as_deref(), value);
+                    let noun = next_word.as_deref().filter(|_| pause == 0);
+                    let fem = ends_feminine_noun(noun, value);
                     expanded.extend(number_to_words(dict, value, ordinal, fem));
+                    if ordinal.is_none() {
+                        if value % 10 == 1 && value % 100 != 11 && noun.is_some_and(neuter_count) {
+                            if let Some(last) = expanded.last_mut() {
+                                *last = number_form(dict, "1", 2, "одно");
+                            }
+                        }
+                        // A written number and its spoken equivalent must
+                        // trigger the same stress in «двадцать три сло́ва».
+                        if noun.is_some_and(|s| dict.homographs.contains_key(s)) {
+                            cardinal_tail = expanded.last().cloned();
+                        }
+                    }
                 }
                 TokKind::Clock { h, m, s }
                     if s.is_some()
@@ -4197,8 +4235,11 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                     }
                     continue;
                 }
-                let prev = if w.eq_ignore_ascii_case("read")
+                let prev = if idx > 0 && tokens[idx - 1].pause_after > 0 {
+                    None
+                } else if w.eq_ignore_ascii_case("read")
                     && idx >= 2
+                    && tokens[idx - 2].pause_after == 0
                     && prev_surface
                         .as_deref()
                         .is_some_and(|p| p.eq_ignore_ascii_case("i"))
@@ -4207,6 +4248,14 @@ pub(crate) fn plan_segments(text: &str, dict: &Dictionary) -> Vec<PlannedSegment
                         .is_some_and(|p| p.eq_ignore_ascii_case("yesterday"))
                 {
                     Some("yesterday")
+                } else if previous_cardinal.is_some()
+                    && !dict.homographs.get(&word_key).is_some_and(|rules| {
+                        rules
+                            .iter()
+                            .any(|rule| rule.prev.as_ref() == prev_surface.as_ref())
+                    })
+                {
+                    previous_cardinal.as_deref()
                 } else {
                     prev_surface.as_deref()
                 };
