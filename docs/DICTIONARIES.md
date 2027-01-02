@@ -8,8 +8,8 @@ by key; new words are appended. Built-in files live in `dicts/`:
 | File | Purpose | Entries |
 |---|---|---:|
 | `ru_stress.tsv` | word stress lexicon | 4,039 |
-| `ru_stress_overlay.tsv` | common additions/fixes | 1,733 |
-| `ru_homographs.tsv` | context-sensitive stress rules | 312 |
+| `ru_stress_overlay.tsv` | common additions/fixes | 1,823 |
+| `ru_homographs.tsv` | context-sensitive stress rules | 388 |
 | `ru_abbreviations.tsv` | abbreviation expansions | 69 |
 | `ru_numbers.tsv` | Russian number forms | 129 |
 | `ru_pronunciation.tsv` | whole-word raw-phone exceptions | 62 |
@@ -117,10 +117,11 @@ word<TAB>condition<TAB>N
 ```
 
 `N` is 1-based. `condition` is `-` (default), `prev=WORD`, `next=WORD`, or
-`prev=WORD&next=WORD`; adjacent lowercase word tokens are matched skipping
-punctuation. Rules are tried in file order; a matching rule wins over the
-stress dictionary. An external homograph file replaces built-in rules for the
-words it mentions.
+`prev=WORD&next=WORD`. Context stops at a pause. A preceding cardinal
+can match its last spoken word, so `prev=три` covers both «три» and «23».
+An explicit numeric key takes precedence. Rules are tried in file order.
+A matching rule wins over the stress dictionary. An external homograph file
+replaces built-in rules for the words it mentions.
 
 ### Abbreviations
 
@@ -137,8 +138,8 @@ form also accepts `abbreviation = expansion`. Example: `т.д.	так далее
 key<TAB>form1|form2|...
 ```
 
-Keys cover cardinals/scales/ordinals/months/time. Context selects a form:
-units use masculine `form1` / feminine `form2`; ordinals use
+Cardinals use masculine `form1` and feminine `form2`. The entry for 1
+also accepts a neuter `form3` for phrases such as «21 сообщение». Ordinals use
 `masc|neut|fem|gen|prep|dat|instr|plural nom|plural gen/prep` in order. The
 normalizer expands digits, dates and common units before tokenization; see
 `dicts/ru_numbers.tsv` for the full key table.

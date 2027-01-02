@@ -185,19 +185,104 @@ fn edge_pitch_cost(a: u8, b: u8, voiced: bool) -> f32 {
     0.26 * step / (step + 4.0)
 }
 
-fn transition(tables: &JoinTables<'_>, left: &State, right: &State, both_voiced: bool) -> f32 {
+// Preserve the run of adjacent units where a short vowel or a final
+// syllable would otherwise acquire an extra pitch reset. A cut inside
+// a stop closure is cheaper than separating the burst from its vowel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Join {
+    Normal,
+    InitialStop,
+    ReducedVowel,
+    AfterVowel,
+    Ending,
+}
+
+impl Join {
+    fn choose(phones: &[u8], plan: &[Prosody], i: usize, left: bool) -> Self {
+        let p = plan[i];
+        let Some(syllable) = p.syllable else {
+            return Self::Normal;
+        };
+        if i <= 2
+            && plan
+                .get(1)
+                .is_some_and(|p| !p.stressed && p.syllable.is_some())
+            && matches!(phones, [b'#', b'd' | b'b' | b'g', b'@', ..])
+        {
+            return match (i, left) {
+                (0, _) => Self::InitialStop,
+                (1, _) => Self::ReducedVowel,
+                (2, true) => Self::AfterVowel,
+                _ => Self::Normal,
+            };
+        }
+        if !p.final_word || !is_voiced_raw(phones[i + 1] as char) {
+            return Self::Normal;
+        }
+        // In меню? the rise can peak on the nasal. Let the recording
+        // supply the rest of the curve, including a falling vowel.
+        let open = p.final_syllable
+            && syllable.accented
+            && ((p.rising && is_vowel_raw(phones[plan.len()] as char))
+                || matches!(phones, [.., b'N' | b'L', b'U', b'#']));
+        // In -ение the stressed vowel can flow into both halves of
+        // the nasal. After a cluster retain the onset of the vowel.
+        let contracted = !p.rising
+            && plan[plan.len() - 1].lengthened
+            && matches!(phones, [.., b'e' | b'E', b'N', b'$', b'#'])
+            && match plan.len() - i {
+                1 | 2 => true,
+                3 => i >= 2 && is_vowel_raw(phones[i - 1] as char),
+                _ => false,
+            };
+        if (!open && !contracted) || (left && p.rising && !p.last) {
+            Self::Normal
+        } else {
+            Self::Ending
+        }
+    }
+
+    fn splice_cost(self, a: u8, b: u8, distance: f32, voiced: bool, left: bool) -> f32 {
+        let cut = match self {
+            Self::Normal => {
+                let scale = if voiced { 1.0 } else { 0.65 };
+                let spectral = if distance < 60.0 { 0.001 } else { 0.010 };
+                return 0.21
+                    + scale * (edge_pitch_cost(a, b, voiced) + spectral * distance.min(230.0));
+            }
+            Self::InitialStop => 0.13,
+            _ if left => 1.20,
+            _ => 0.40,
+        };
+        let step = if a.min(b) >= 21 {
+            0.11 * f32::from(a.abs_diff(b))
+        } else if voiced {
+            1.5
+        } else {
+            0.0
+        };
+        cut + step + 0.016 * distance + if distance >= 60.0 { 2.0 } else { 0.0 }
+    }
+}
+
+fn transition(
+    tables: &JoinTables<'_>,
+    left: &State,
+    right: &State,
+    both_voiced: bool,
+    join: Join,
+    left_half: bool,
+) -> f32 {
     if consecutive(left.unit, right.unit) {
         return 0.0;
     }
-    let distance = tables.distance(&left.edges, &right.edges) as f32;
-    let a = left.edges.pitch[1];
-    let b = right.edges.pitch[0];
-    let pitch = edge_pitch_cost(a, b, both_voiced);
-    // Preserve uncut transitions. Penalize increasingly dissimilar spectra
-    // more strongly when the waveform has a periodic carrier on both sides.
-    let scale = if both_voiced { 1.0 } else { 0.65 };
-    let spectral = if distance < 60.0 { 0.001 } else { 0.010 };
-    0.21 + scale * (pitch + spectral * distance.min(230.0))
+    join.splice_cost(
+        left.edges.pitch[1],
+        right.edges.pitch[0],
+        tables.distance(&left.edges, &right.edges) as f32,
+        both_voiced,
+        left_half,
+    )
 }
 
 /// Position labels used by the acoustic index. These describe the
@@ -531,18 +616,63 @@ impl Target {
         cost
     }
 
-    // A weak vowel at the end of a question may need two different
-    // recordings. Match the approach from the accented syllable on
-    // the left and a genuine word-final release on the right.
+    // The target scores still rank recordings within a continuous run.
+    // Avoid rejecting an intact transition for a small timing difference.
+    fn joined_cost(&self, rec: Rec, cost: f32, join: Join, left: bool) -> f32 {
+        let f = rec.rec10;
+        if join != Join::Ending {
+            let mut score = 0.30 * cost;
+            if f[0] == 1 && !self.prosody.lengthened {
+                score += 1.2;
+            }
+            if join == Join::InitialStop && left {
+                score += ((f32::from(f[1]) - 115.0) / 27.0).powi(2);
+            }
+            if join == Join::ReducedVowel && (f[4] != self.context[1] || f[6] != self.context[2]) {
+                score += 0.70;
+            }
+            score
+        } else if self.prosody.rising {
+            0.22 * cost + if f[2] == 1 { 0.0 } else { 1.70 }
+        } else {
+            0.30 * cost + if f[2] == 1 { 0.85 } else { 0.0 }
+        }
+    }
+
+    // A reduced ending carries the transition out of the stressed
+    // vowel even when there is a soft nasal between the two vowels.
     fn release_cost(&self, f: &[u8; 10], left: bool) -> f32 {
-        if !self.vowel
-            || !self.prosody.rising
-            || self.prosody.stressed
-            || self.prosody.syllable.is_none()
-        {
+        if self.prosody.syllable.is_none() {
             return 0.0;
         }
-        let [prev2, prev, next, _] = self.context;
+        let [prev2, prev, next, next2] = self.context;
+        if !self.prosody.rising {
+            if !self.prosody.final_word {
+                return 0.0;
+            }
+            if self.vowel
+                && self.prosody.last
+                && self.prosody.lengthened
+                && !self.prosody.stressed
+                && f[3] != prev2
+            {
+                return if left { 0.58 } else { 0.19 };
+            }
+            if self.prosody.final_syllable
+                && self.phone == context(b'N')
+                && next == context(b'$')
+                && next2 == context(b'#')
+            {
+                return (if f[7] != next2 { 0.22 } else { 0.0 })
+                    + (if f[4] != prev { 0.34 } else { 0.0 });
+            }
+            return 0.0;
+        }
+        // In a question match the approach on the left and a genuine
+        // word-final release on the right.
+        if !self.vowel || self.prosody.stressed {
+            return 0.0;
+        }
         if !self.prosody.last {
             return if f[4] != prev || f[6] != next {
                 0.30
@@ -752,6 +882,7 @@ pub(crate) fn select(
                 target.context[2]
             };
             let edge = if left { 4 } else { 6 };
+            let join = Join::choose(phones, prosody, i, left);
             let mut matching = 0;
             candidates.clear();
             for (index, &id) in ids.iter().enumerate() {
@@ -761,6 +892,9 @@ pub(crate) fn select(
                 let unit = db.rec(id);
                 matching += usize::from(unit.rec10[edge] == expected);
                 let mut cost = target.cost(db, unit, left);
+                if join != Join::Normal {
+                    cost = target.joined_cost(unit, cost, join, left);
+                }
                 // In a voiced fricative the vowel transition identifies
                 // the consonant. A duration match before a different vowel
                 // can leave a short, stop-like attack at a word boundary.
@@ -808,11 +942,13 @@ pub(crate) fn select(
                         if earlier.cost >= best {
                             continue;
                         }
-                        let mut score =
-                            earlier.cost + transition(&tables, earlier, &state, both_voiced);
+                        let mut score = earlier.cost
+                            + transition(&tables, earlier, &state, both_voiced, join, left);
                         if !left {
                             if target.vowel {
-                                score += target.vowel_cost(earlier, &state);
+                                if join == Join::Normal {
+                                    score += target.vowel_cost(earlier, &state);
+                                }
                             } else {
                                 score += split_stop_cost(
                                     current,
@@ -823,7 +959,11 @@ pub(crate) fn select(
                             }
                             let actual = (earlier.unit.dur + unit.dur) as f32;
                             let error = (actual / duration - 1.0).abs() * timing_weight.sqrt();
-                            score += 1.10 * error + 0.5 * error * error;
+                            score += if join == Join::Normal {
+                                1.10 * error + 0.5 * error * error
+                            } else {
+                                0.10 * error + 0.15 * error * error
+                            };
                         }
                         if score < best {
                             best = score;
@@ -869,6 +1009,41 @@ pub(crate) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuts_across_connected_phones_favor_a_matched_voiced_edge() {
+        let join = Join::Ending;
+        let smooth = join.splice_cost(142, 141, 24.0, true, true);
+        assert!(smooth < join.splice_cost(142, 138, 24.0, true, true));
+        assert!(smooth < join.splice_cost(142, 141, 68.0, true, true));
+        assert!(smooth < join.splice_cost(142, 0, 0.0, true, true));
+        assert!(smooth > join.splice_cost(142, 141, 24.0, true, false));
+        assert!(smooth > Join::InitialStop.splice_cost(142, 141, 24.0, true, false));
+    }
+
+    #[test]
+    fn release_join_requires_a_terminal_russian_syllable() {
+        let mut plan = vec![Prosody::default(); 4];
+        for p in &mut plan[2..] {
+            p.syllable = Some(Syllable {
+                accented: true,
+                ..Syllable::default()
+            });
+            p.final_word = true;
+            p.final_syllable = true;
+            p.rising = true;
+        }
+        plan[3].last = true;
+        let phones = b"#M$NU#";
+        assert_eq!(Join::choose(phones, &plan, 2, true), Join::Normal);
+        assert_eq!(Join::choose(phones, &plan, 2, false), Join::Ending);
+        assert_eq!(Join::choose(phones, &plan, 3, true), Join::Ending);
+        plan[3].final_word = false;
+        assert_eq!(Join::choose(phones, &plan, 3, true), Join::Normal);
+        plan[3].final_word = true;
+        plan[3].syllable = None;
+        assert_eq!(Join::choose(phones, &plan, 3, true), Join::Normal);
+    }
 
     #[test]
     fn selection_tracks_russian_syllables_and_word_breaks() {

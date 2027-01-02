@@ -1,9 +1,10 @@
 # Russian number lexicon (cardinals, scales, ordinals, months, time).
 # Format: key<TAB>form1|form2|... (context selects a form; see docs/DICTIONARIES.md).
-# Units: masculine form1, feminine form2; ordinal forms: masc, neut, fem,
+# Units: masculine form1, feminine form2, neuter form3 for one.
+# Ordinal forms: masc, neut, fem,
 # gen, prep, dat, instr, plural nom, plural gen/prep.
 0	ноль
-1	один|одна
+1	один|одна|одно
 2	два|две
 3	три
 4	четыре
