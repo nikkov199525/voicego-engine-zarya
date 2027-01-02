@@ -123,6 +123,11 @@ for file in (map(Path, sys.argv[1:]) if sys.argv[1:] else (ROOT / "dist").glob("
             assert render(["Сохранить", pause, "текст"]) == render(["Сохранить"]) + bytes(4410) + render(["текст"])
             assert render(["Сохранить", "изменения?"]) == render(["Сохранить изменения?"])
             assert render(["А почему", "же?"]) == render(["А почему же?"])
+            assert render(["Открыть", "меню?"]) == render(["Открыть меню?"])
+            assert render(["До", "свидания."]) == render(["До свидания."])
+            assert render(["До начала", "слова"]) == render(["До нача́ла сло́ва"])
+            assert render(["Выделено", "23 слова"]) == render(["Выделено двадцать три сло́ва"])
+            assert render(["1 сообщение"]) == render(["Одно сообщение"])
             title = "Выбор синтезатора"
             role = "диалог"
             phrase = render([title + " " + role])
